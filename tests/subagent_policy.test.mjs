@@ -1,5 +1,7 @@
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import assert from "node:assert/strict";
-import { readFile, readdir } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -13,10 +15,10 @@ const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const contract = [
   "主 Agent（代理）决定是否委派、何时委派以及调用几个角色。",
-  "| Explorer（调查者） | 搜索、研究并收集证据。 | `gpt-6-luna` | `low`（低） | 只读 |",
-  "| Implementer（实施者） | 根据已确认需求修改代码或文档并验证结果。 | `gpt-6.1-sol` | `medium`（中） | 可写 |",
-  "| Reviewer（审查者） | 根据需求和仓库规则独立审查代码或文档。 | `gpt-6.1-sol` | `high`（高） | 只读 |",
-  "| Architect（架构师） | 调查架构、架构决策和疑难缺陷。 | `gpt-6-sol` | `xhigh`（超高） | 只读 |",
+  "| Explorer（调查者） | 搜索、研究并收集证据。 | 只读 |",
+  "| Implementer（实施者） | 根据已确认需求修改代码或文档并验证结果。 | 可写 |",
+  "| Reviewer（审查者） | 根据需求和仓库规则独立审查代码或文档。 | 只读 |",
+  "| Architect（架构师） | 调查架构、架构决策和疑难缺陷。 | 只读 |",
   "无法使用指定模型或思考强度时，改用宿主默认的模型和思考强度承载同一角色",
   "四个角色默认使用宿主已配置的具名代理；宿主不支持具名代理时，才显式回退到通用代理，并声明具名代理不可用、实际配置和同等读写边界",
   "只读角色的具名代理若实际边界被宿主或父会话覆盖，仍使用该具名代理完成只读任务，并明确声明“只读边界回退”、实际权限和未执行的写入限制；这不是通用代理回退",
@@ -36,7 +38,7 @@ test("subagent-policy keeps its portable Skill contract and directory structure"
     assert.match(frontmatter, /四个通用子代理角色/);
     assert.deepEqual((await readdir(packageRoot)).sort(), [".claude-plugin", ".codex-plugin", "skills"]);
     assert.deepEqual(await readdir(resolve(packageRoot, "skills")), ["subagent-policy"]);
-    assert.deepEqual(await readdir(skillRoot), ["SKILL.md"]);
+    assert.deepEqual((await readdir(skillRoot)).sort(), ["SKILL.md", "assets", "scripts"]);
 
     const content = await readFile(skillPath, "utf8");
     for (const text of contract) assert.match(content, new RegExp(escapeRegExp(text)));
@@ -82,5 +84,36 @@ test("subagent-policy keeps its portable Skill contract and directory structure"
       "必须依次定义角色、决策、提示词和验收",
     );
     assert.doesNotMatch(content, /prompt_mode|extensions: false|host Adapter|活跃模型注册表|默认代理已禁用/);
-    assert.doesNotMatch(content, /\bPi\b|\bClaude\b|\bCodex\b/);
+    assert.doesNotMatch(content, /\bPi\b/);
+});
+
+test("personal configuration applies to different projects and rejects partial updates", async (t) => {
+    const home = await mkdtemp(resolve(tmpdir(), "personal-role-test-"));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const configHome = resolve(home, "codex");
+    const project = resolve(home, "project");
+    await mkdir(project);
+    const apply = (cwd, ...args) => spawnSync("python", [
+      resolve(skillRoot, "scripts/apply_roles.py"), ...args,
+    ], { cwd, env: { ...process.env, USERPROFILE: home, HOME: home, CODEX_HOME: configHome }, encoding: "utf8" });
+    const first = apply(project);
+    assert.equal(first.status, 0, first.stderr);
+    const personal = resolve(home, ".agents/subagent-policy/roles.toml");
+    const original = await readFile(personal, "utf8");
+    const explorer = resolve(configHome, "agents/explorer.toml");
+    const reviewer = resolve(configHome, "agents/reviewer.toml");
+    const reviewerTime = (await stat(reviewer)).mtimeMs;
+    const before = await readFile(explorer, "utf8");
+    assert.match(before, /gpt-6\.1-terra/);
+    await writeFile(explorer, before + "\n# user note\n");
+    await writeFile(personal, original.replace("gpt-6.1-terra", "gpt-6.2-sol"));
+    assert.equal(apply(home, "--check").status, 1);
+    assert.equal(apply(home).status, 0);
+    assert.equal(apply(project, "--check").status, 0);
+    assert.equal(await readFile(explorer, "utf8"), before.replace("gpt-6.1-terra", "gpt-6.2-sol") + "\n# user note\n");
+    assert.match(apply(project).stdout, /更新文件数 0/);
+    assert.equal((await stat(reviewer)).mtimeMs, reviewerTime);
+    await writeFile(personal, original.replace('[architect]', '[invalid]'));
+    assert.notEqual(apply(project).status, 0);
+    assert.match(await readFile(explorer, "utf8"), /gpt-6\.2-sol/);
 });
