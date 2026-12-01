@@ -77,12 +77,12 @@ class TestWorkspace:
         config = home / ".agents/subagent-policy/roles.toml"
         original = config.read_text()
         role = agents / "explorer.toml"
-        before = role.read_bytes() + b"\n# custom comment\n"
+        before = role.read_bytes().replace(b'model = "gpt-6.1-terra"', br'"\u006dodel" = """gpt-6.1-terra"""') + b"\n# custom comment\n"
         role.write_bytes(before)
         config.write_text(original.replace("gpt-6.1-terra", "gpt-6.2-sol"))
         assert apply(tmp_path, "--check").returncode == 1
         assert apply(tmp_path).returncode == 0
-        assert role.read_bytes() == before.replace(b"gpt-6.1-terra", b"gpt-6.2-sol")
+        assert role.read_bytes() == before.replace(b'"""gpt-6.1-terra"""', b'"gpt-6.2-sol"')
         assert apply(project, "--check").returncode == 0
         snapshots = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in agents.glob("*.toml")}
         assert apply(project).returncode == 0

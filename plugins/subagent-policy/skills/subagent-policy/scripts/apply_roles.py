@@ -44,6 +44,26 @@ def read_optional(path):
         return None
 
 
+def replace_string(text, key, literal, value):
+    expected = tomllib.loads(text) | {key: value}
+    assignments = re.compile(r"""(?m)^[ \t]*([\w-]+|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*')[ \t]*=[ \t]*""")
+    endings = re.compile(r"""["'](?=[ \t]*(?:#|\r?\n|\Z))""")
+    for assignment in assignments.finditer(text):
+        try:
+            key_matches = key in tomllib.loads(assignment[1] + " = 0")
+        except tomllib.TOMLDecodeError:
+            continue
+        if key_matches:
+            for end in endings.finditer(text, assignment.end()):
+                candidate = text[:assignment.end()] + literal + text[end.end():]
+                try:
+                    if tomllib.loads(candidate) == expected:
+                        return candidate
+                except tomllib.TOMLDecodeError:
+                    continue
+    raise ValueError(f"无法保留其他字段并更新 {key}")
+
+
 def render(raw, role, values):
     before = parse(raw)
     if before.get("name") != role:
@@ -60,18 +80,7 @@ def render(raw, role, values):
         # Only edit an assignment whose replacement changes exactly this root key.
         if before[key] == value:
             continue
-        pattern = rf"""(?m)^([ \t]*(?:{key}|"{key}"|'{key}')[ \t]*=[ \t]*)(?:"(?:\\.|[^"\r\n])*"|'[^'\r\n]*')"""
-        for match in re.finditer(pattern, text):
-            candidate = text[:match.start()] + match[1] + literal + text[match.end():]
-            try:
-                correct = tomllib.loads(candidate) == (tomllib.loads(text) | {key: value})
-            except tomllib.TOMLDecodeError:
-                correct = False
-            if correct:
-                text = candidate
-                break
-        else:
-            raise ValueError(f"{role} 中 {key} 的写法无法安全更新，请改成单行字符串")
+        text = replace_string(text, key, literal, value)
     result = text.encode("utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8")
     if parse(result) != before | values:
         raise ValueError(f"{role} 出现意外变更")
