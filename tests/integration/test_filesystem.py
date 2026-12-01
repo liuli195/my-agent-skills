@@ -56,7 +56,13 @@ def run_snapshots(project, output, *arguments):
 
 class TestWorkspace:
     def test_apply_personal_roles_across_projects(self, tmp_path):
-        script = REPO_ROOT / "plugins/subagent-policy/skills/subagent-policy/scripts/apply_roles.py"
+        bundle = tmp_path / "bundle"
+        packed = run_snapshots(REPO_ROOT, bundle)
+        assert packed.returncode == 0, packed.stderr
+        installed = tmp_path / "installed"
+        with zipfile.ZipFile(next(bundle.glob("subagent-policy-*.zip"))) as archive:
+            archive.extractall(installed)
+        script = installed / "skills/subagent-policy/scripts/apply_roles.py"
         home = tmp_path / "user"
         agents = tmp_path / "custom-codex" / "agents"
         env = os.environ | {"USERPROFILE": str(home), "HOME": str(home), "CODEX_HOME": str(agents.parent)}
@@ -83,6 +89,21 @@ class TestWorkspace:
         config.write_text(original.replace("[architect]", "[invalid]"))
         assert apply(project).returncode != 0
         assert all((p.read_bytes(), p.stat().st_mtime_ns) == state for p, state in snapshots.items())
+
+        # Fail the second replacement after one role has already changed.
+        config.write_text(original.replace('medium', 'high'))
+        original_replace = os.replace
+
+        def reject_implementer(source, target):
+            if target.name == "implementer.toml":
+                raise OSError("simulated replacement failure")
+            return original_replace(source, target)
+
+        with patch.dict(os.environ, env), patch.object(sys, "argv", [str(script)]), patch.object(
+            os, "replace", side_effect=reject_implementer
+        ), pytest.raises(SystemExit, match="simulated replacement failure"):
+            runpy.run_path(str(script), run_name="__main__")
+        assert all(p.read_bytes() == state[0] for p, state in snapshots.items())
 
     def test_development_market_tools_run_from_independent_installations(self, tmp_path):
         project = snapshot_source(tmp_path)
