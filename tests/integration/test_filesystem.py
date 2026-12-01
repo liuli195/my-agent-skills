@@ -92,17 +92,20 @@ class TestWorkspace:
 
         # Fail the second replacement after one role has already changed.
         config.write_text(original.replace('medium', 'high'))
-        original_replace = os.replace
-
-        def reject_implementer(source, target):
-            if target.name == "implementer.toml":
-                raise OSError("simulated replacement failure")
-            return original_replace(source, target)
-
-        with patch.dict(os.environ, env), patch.object(sys, "argv", [str(script)]), patch.object(
-            os, "replace", side_effect=reject_implementer
-        ), pytest.raises(SystemExit, match="simulated replacement failure"):
-            runpy.run_path(str(script), run_name="__main__")
+        fault = """
+import os, runpy, sys
+replace = os.replace
+def fail_second(source, target):
+    if target.name == "implementer.toml":
+        raise OSError("simulated replacement failure")
+    replace(source, target)
+os.replace = fail_second
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        failed = subprocess.run([sys.executable, "-c", fault, str(script)], cwd=project,
+                                env=env, capture_output=True)
+        assert failed.returncode != 0 and b"simulated replacement failure" in failed.stderr
         assert all(p.read_bytes() == state[0] for p, state in snapshots.items())
 
     def test_development_market_tools_run_from_independent_installations(self, tmp_path):
