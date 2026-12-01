@@ -1,7 +1,5 @@
-import { spawnSync } from "node:child_process";
-import { tmpdir } from "node:os";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile, stat } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -85,35 +83,4 @@ test("subagent-policy keeps its portable Skill contract and directory structure"
     );
     assert.doesNotMatch(content, /prompt_mode|extensions: false|host Adapter|活跃模型注册表|默认代理已禁用/);
     assert.doesNotMatch(content, /\bPi\b/);
-});
-
-test("personal configuration applies to different projects and rejects partial updates", async (t) => {
-    const home = await mkdtemp(resolve(tmpdir(), "personal-role-test-"));
-    t.after(() => rm(home, { recursive: true, force: true }));
-    const configHome = resolve(home, "codex");
-    const project = resolve(home, "project");
-    await mkdir(project);
-    const apply = (cwd, ...args) => spawnSync("python", [
-      resolve(skillRoot, "scripts/apply_roles.py"), ...args,
-    ], { cwd, env: { ...process.env, USERPROFILE: home, HOME: home, CODEX_HOME: configHome }, encoding: "utf8" });
-    const first = apply(project);
-    assert.equal(first.status, 0, first.stderr);
-    const personal = resolve(home, ".agents/subagent-policy/roles.toml");
-    const original = await readFile(personal, "utf8");
-    const explorer = resolve(configHome, "agents/explorer.toml");
-    const reviewer = resolve(configHome, "agents/reviewer.toml");
-    const reviewerTime = (await stat(reviewer)).mtimeMs;
-    const before = await readFile(explorer, "utf8");
-    assert.match(before, /gpt-6\.1-terra/);
-    await writeFile(explorer, before + "\n# user note\n");
-    await writeFile(personal, original.replace("gpt-6.1-terra", "gpt-6.2-sol"));
-    assert.equal(apply(home, "--check").status, 1);
-    assert.equal(apply(home).status, 0);
-    assert.equal(apply(project, "--check").status, 0);
-    assert.equal(await readFile(explorer, "utf8"), before.replace("gpt-6.1-terra", "gpt-6.2-sol") + "\n# user note\n");
-    assert.match(apply(project).stdout, /更新文件数 0/);
-    assert.equal((await stat(reviewer)).mtimeMs, reviewerTime);
-    await writeFile(personal, original.replace('[architect]', '[invalid]'));
-    assert.notEqual(apply(project).status, 0);
-    assert.match(await readFile(explorer, "utf8"), /gpt-6\.2-sol/);
 });

@@ -55,6 +55,35 @@ def run_snapshots(project, output, *arguments):
 
 
 class TestWorkspace:
+    def test_apply_personal_roles_across_projects(self, tmp_path):
+        script = REPO_ROOT / "plugins/subagent-policy/skills/subagent-policy/scripts/apply_roles.py"
+        home = tmp_path / "user"
+        agents = tmp_path / "custom-codex" / "agents"
+        env = os.environ | {"USERPROFILE": str(home), "HOME": str(home), "CODEX_HOME": str(agents.parent)}
+        project = tmp_path / "another-project"
+        project.mkdir()
+
+        def apply(cwd, *args):
+            return subprocess.run([sys.executable, str(script), *args], cwd=cwd, env=env,
+                                  capture_output=True, text=True)
+
+        assert apply(project).returncode == 0
+        config = home / ".agents/subagent-policy/roles.toml"
+        original = config.read_text()
+        role = agents / "explorer.toml"
+        before = role.read_bytes() + b"\n# custom comment\n"
+        role.write_bytes(before)
+        config.write_text(original.replace("gpt-6.1-terra", "gpt-6.2-sol"))
+        assert apply(tmp_path, "--check").returncode == 1
+        assert apply(tmp_path).returncode == 0
+        assert role.read_bytes() == before.replace(b"gpt-6.1-terra", b"gpt-6.2-sol")
+        assert apply(project, "--check").returncode == 0
+        snapshots = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in agents.glob("*.toml")}
+        assert apply(project).returncode == 0
+        config.write_text(original.replace("[architect]", "[invalid]"))
+        assert apply(project).returncode != 0
+        assert all((p.read_bytes(), p.stat().st_mtime_ns) == state for p, state in snapshots.items())
+
     def test_development_market_tools_run_from_independent_installations(self, tmp_path):
         project = snapshot_source(tmp_path)
         for relative in ("scripts/local_plugin_build.py", ".agents/plugins/marketplace.json",
