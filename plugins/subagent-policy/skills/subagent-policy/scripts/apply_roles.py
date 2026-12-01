@@ -163,6 +163,7 @@ def run(check):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="只读核对当前设置")
     args = parser.parse_args()
