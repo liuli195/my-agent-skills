@@ -9,7 +9,7 @@ A named responsibility selected for one delegated task after the main Agent（�
 _Avoid_: Profile, mode
 
 **Subagent Policy（子代理策略）**:
-The host-neutral Skill（技能） contract that defines four fixed Subagent roles（子代理角色）, their models, reasoning levels, read/write boundaries, and delegation prompts; the main Agent（代理） decides whether and when to delegate.
+The host-neutral Skill（技能） contract that defines four fixed Subagent roles（子代理角色）, their user-configurable models and reasoning levels, read/write boundaries, and delegation prompts; the main Agent（代理） decides whether and when to delegate.
 _Avoid_: Pi Subagent Policy, Agent installer, runtime dispatcher
 
 **Policy-validated Agent dispatch（策略校验 Agent 派发）**:

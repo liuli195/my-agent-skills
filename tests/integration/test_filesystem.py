@@ -55,6 +55,59 @@ def run_snapshots(project, output, *arguments):
 
 
 class TestWorkspace:
+    def test_apply_personal_roles_across_projects(self, tmp_path):
+        bundle = tmp_path / "bundle"
+        packed = run_snapshots(REPO_ROOT, bundle)
+        assert packed.returncode == 0, packed.stderr
+        installed = tmp_path / "installed"
+        with zipfile.ZipFile(next(bundle.glob("subagent-policy-*.zip"))) as archive:
+            archive.extractall(installed)
+        script = installed / "skills/subagent-policy/scripts/apply_roles.py"
+        home = tmp_path / "user"
+        agents = tmp_path / "custom-codex" / "agents"
+        env = os.environ | {"USERPROFILE": str(home), "HOME": str(home), "CODEX_HOME": str(agents.parent)}
+        project = tmp_path / "another-project"
+        project.mkdir()
+
+        def apply(cwd, *args):
+            return subprocess.run([sys.executable, str(script), *args], cwd=cwd, env=env,
+                                  capture_output=True, text=True)
+
+        assert apply(project).returncode == 0
+        config = home / ".agents/subagent-policy/roles.toml"
+        original = config.read_text()
+        role = agents / "explorer.toml"
+        before = role.read_bytes().replace(b'model = "gpt-6.1-terra"', br'"\u006dodel" = """gpt-6.1-terra"""') + b"\n# custom comment\n"
+        role.write_bytes(before)
+        config.write_text(original.replace("gpt-6.1-terra", "gpt-6.2-sol"))
+        assert apply(tmp_path, "--check").returncode == 1
+        assert apply(tmp_path).returncode == 0
+        assert role.read_bytes() == before.replace(b'"""gpt-6.1-terra"""', b'"gpt-6.2-sol"')
+        assert apply(project, "--check").returncode == 0
+        snapshots = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in agents.glob("*.toml")}
+        assert apply(project).returncode == 0
+        config.write_text(original.replace("[architect]", "[invalid]"))
+        assert apply(project).returncode != 0
+        assert all((p.read_bytes(), p.stat().st_mtime_ns) == state for p, state in snapshots.items())
+
+        # Fail the second replacement after one role has already changed.
+        config.write_text(original.replace('medium', 'high'))
+        fault = """
+import os, runpy, sys
+replace = os.replace
+def fail_second(source, target):
+    if target.name == "implementer.toml":
+        raise OSError("simulated replacement failure")
+    replace(source, target)
+os.replace = fail_second
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        failed = subprocess.run([sys.executable, "-c", fault, str(script)], cwd=project,
+                                env=env, capture_output=True)
+        assert failed.returncode != 0 and b"simulated replacement failure" in failed.stderr
+        assert all(p.read_bytes() == state[0] for p, state in snapshots.items())
+
     def test_development_market_tools_run_from_independent_installations(self, tmp_path):
         project = snapshot_source(tmp_path)
         for relative in ("scripts/local_plugin_build.py", ".agents/plugins/marketplace.json",
