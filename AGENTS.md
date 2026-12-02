@@ -6,7 +6,7 @@
 
 进入目标项目先读该仓的 `AGENTS.md`（启动规则）。本地目录缺失时，可在获得下载授权后从所列地址克隆。
 
-- fm-commentary-studio（足球经理解说工作室）：`D:\My Project\fm27-commentary-studio`。克隆地址 `https://github.com/liuli195/fm-commentary-studio.git`。变更赛前准备、场景选取或游戏接入时，先读该仓 `docs/plan.md`。
+- fm-commentary-studio（足球经理解说工作室）：`D:\My Project\fm-commentary-studio`。克隆地址 `https://github.com/liuli195/fm-commentary-studio.git`。变更赛前准备、场景选取或游戏接入时，先读该仓 `docs/plan.md`。
 - Wow Addons（魔兽世界插件）：`D:\My Project\Wow Addons`。克隆地址 `https://github.com/liuli195/Wow-Addons.git`。调查游戏接口、部署或发布时，先读该仓协作指南的对应章节。
 - Quant-Research-Lab（量化研究）：`D:\My Project\Quant-Research-Lab`。克隆地址 `https://github.com/liuli195/Quant-Research-Lab.git`。本地研究、聚宽同步和稳健性分析使用该仓对应的项目技能。
 
