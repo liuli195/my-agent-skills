@@ -316,3 +316,12 @@ test("默认独立工作区，先查目标仓库主分支和主工作区", async
   assert.match(requirements, /获门禁一授权后[^\n]*暂存[^\n]*复查[^\n]*再创建/);
   assert.match(requirements, /逐文件核对[^\n]*相同内容[^\n]*不一致[^\n]*停止/);
 });
+
+test("门禁二默认从目标之外安全清理独立工作区", async () => {
+  const delivery = await readFile(resolve(skillRoot, "references", "delivery.md"), "utf8");
+  assert.match(delivery, /默认删除[^\n]*准确路径[^\n]*明确保留/);
+  assert.match(delivery, /合并成功[^\n]*安全收尾[^\n]*--remove-worktree/);
+  assert.match(delivery, /从目标工作区外[^\n]*--project[^\n]*准确路径/);
+  assert.match(delivery, /未提交[^\n]*仍被其他任务使用[^\n]*保留/);
+  assert.match(delivery, /登记和实体目录均已删除[^\n]*报告删除完成/);
+});
