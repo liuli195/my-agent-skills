@@ -306,3 +306,13 @@ test("完整流程逐项核对技能结果和逐张核对票据", async () => {
   assert.match(requirements, /缺项或不一致[^\n]*停止[^\n]*展示门禁一/);
   assert.match(requirements, /^- Fast（快速）路径必须按入口规则解析并依次加载、读取和实际调用 `to-spec` 与 `to-tickets`。$/m);
 });
+
+test("默认独立工作区，先查目标仓库主分支和主工作区", async () => {
+  const requirements = await readFile(resolve(skillRoot, "references", "requirements.md"), "utf8");
+  assertInOrder(requirements, "先核对主分支和主工作区", "仅按步骤 5 写入需求产物");
+  assert.match(requirements, /默认使用独立工作区[^\n]*目标仓库[^\n]*\.local\/worktrees\/<任务名>/);
+  assert.match(requirements, /未提交[^\n]*未跟踪[^\n]*正在进行[^\n]*停止/);
+  assert.match(requirements, /没有初始化脚本[^\n]*开发说明[^\n]*自动检查/);
+  assert.match(requirements, /获门禁一授权后[^\n]*暂存[^\n]*复查[^\n]*再创建/);
+  assert.match(requirements, /逐文件核对[^\n]*相同内容[^\n]*不一致[^\n]*停止/);
+});
