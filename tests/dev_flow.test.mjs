@@ -298,3 +298,11 @@ test("dev-flow keeps its portable Skill contract and directory structure", async
       assert.match(content, new RegExp(`references/${escapeRegExp(name)}`));
     }
 });
+
+test("完整流程逐项核对技能结果和逐张核对票据", async () => {
+  const requirements = await readFile(resolve(skillRoot, "references", "requirements.md"), "utf8");
+  assert.match(requirements, /完整流程[^\n]*主代理[^\n]*逐项核对[^\n]*需求讨论[^\n]*架构设计/);
+  assert.match(requirements, /逐张核对[^\n]*需求对应[^\n]*架构设计[^\n]*验证办法/);
+  assert.match(requirements, /缺项或不一致[^\n]*停止[^\n]*展示门禁一/);
+  assert.match(requirements, /^- Fast（快速）路径必须按入口规则解析并依次加载、读取和实际调用 `to-spec` 与 `to-tickets`。$/m);
+});
