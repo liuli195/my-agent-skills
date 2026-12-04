@@ -87,7 +87,6 @@ test("dev-flow keeps its portable Skill contract and directory structure", async
         "my-spec",
         "my-spec-add",
         "pr-flow-complete",
-        "resolving-merge-conflicts",
       ],
     };
     for (const [name, dependencies] of Object.entries(phaseDependencies)) {
@@ -149,12 +148,15 @@ test("dev-flow keeps its portable Skill contract and directory structure", async
     assert.match(delivery, /门禁二授权后[^]*`pr-flow-complete`/);
     assert.match(delivery, /门禁二授权后[^]*需要规格变更[^]*`my-spec-add`[^]*`pr-flow-complete`/);
     assertInOrder(delivery, "预览", "门禁二授权后", "`my-spec-add`", "`pr-flow-complete`");
+    assert.doesNotMatch(devFlowText, /resolving-merge-conflicts/);
     const conflictRecoveryStep = delivery.match(/\n4\.\s+[^]*?(?=\n5\.)/)?.[0];
     assert.ok(conflictRecoveryStep, "缺少交付阶段的冲突恢复步骤");
     assert.match(
       conflictRecoveryStep,
-      /进行中的 Git（版本管理）合并或变基冲突[^]*加载、读取和实际使用 `resolving-merge-conflicts`[^]*受影响的检查[^]*原失败步骤恢复/,
+      /进行中的 Git（版本管理）合并或变基冲突[^]*主代理[^]*双方改动意图[^]*受影响的检查[^]*原失败步骤恢复/,
     );
+
+    assert.match(conflictRecoveryStep, /意图不明确[^]*保留现场[^]*需要决定/);
 
     assert.ok(requirements.includes("`myspec/changes/<change-name>/spec.md`"));
     assert.ok(requirements.includes("`myspec/changes/<change-name>/issues/NN-<slug>.md`"));
