@@ -31,6 +31,7 @@ test("门禁二前集中验收一次，日常检查与合并只复用证据", as
   assert.match(requirements, /门禁一.*真实验收清单.*门禁二前集中执行一次/);
   assert.match(implementation, /禁止.*快速验证、全量验证、持续集成、提交或合并/);
   assert.match(implementation, /模拟.*不能替代真实验收.*不得准备或进入门禁二/);
+  assert.match(implementation, /只补验失败、遗漏或受变更影响的项目/);
   assert.match(delivery, /复用有效证据.*不重新触发整轮验收/);
 });
 
