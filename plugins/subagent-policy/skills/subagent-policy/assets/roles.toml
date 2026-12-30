@@ -1,0 +1,15 @@
+[explorer]
+model = "gpt-6.1-terra"
+model_reasoning_effort = "low"
+
+[implementer]
+model = "gpt-6.2-sol"
+model_reasoning_effort = "medium"
+
+[reviewer]
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+
+[architect]
+model = "gpt-6.2-astra"
+model_reasoning_effort = "medium"
