@@ -21,6 +21,19 @@ function assertInOrder(text, ...needles) {
   }
 }
 
+test("门禁二前集中验收一次，日常检查与合并只复用证据", async () => {
+  const [entry, requirements, implementation, delivery] = await Promise.all(
+    ["SKILL.md", ...references.map((name) => `references/${name}`)].map(
+      (file) => readFile(resolve(skillRoot, file), "utf8"),
+    ),
+  );
+  assert.match(entry, /门禁二的必备条件是端到端真实验收/);
+  assert.match(requirements, /门禁一.*真实验收清单.*门禁二前集中执行一次/);
+  assert.match(implementation, /禁止.*快速验证、全量验证、持续集成、提交或合并/);
+  assert.match(implementation, /模拟.*不能替代真实验收.*不得准备或进入门禁二/);
+  assert.match(delivery, /复用有效证据.*不重新触发整轮验收/);
+});
+
 test("dev-flow keeps its portable Skill contract and directory structure", async () => {
     const frontmatter = (await readFile(resolve(skillRoot, "SKILL.md"), "utf8")).split("---")[1];
     assert.match(frontmatter, /^name: dev-flow$/m);
