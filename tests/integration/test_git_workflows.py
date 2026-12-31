@@ -117,6 +117,14 @@ class TestPrFlow:
         (root / "received").unlink()
         _git(project, "branch", "feature/example")
         _git(project, "push", "origin", "feature/example")
+        receipt = root / f"pr-12-{oid}.json"
+        previous = receipt.read_bytes()
+        receipt.unlink()
+        blocked = invoke_pr_flow(args + ["--notify-only"], module=module)
+        assert blocked.returncode and "source_disposition_unknown" in blocked.stdout
+        assert not (root / "received").exists()
+        receipt.write_bytes(previous)
+        _git(project, "worktree", "add", str(tmp_path / "other"), "feature/example")
         result = invoke_pr_flow(args + ["--notify-only"], module=module)
         assert result.returncode == 0 and (root / "received").exists()
         assert _git(project, "ls-remote", "origin", "refs/heads/feature/example").startswith(oid)

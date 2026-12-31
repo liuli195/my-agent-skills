@@ -3079,7 +3079,7 @@ def hook_receipt(root, event, status):
     return target.name
 
 
-def after_merge(project, worktrees, remote, pr, base_oid, requested):
+def after_merge(project, worktrees, remote, pr, base_oid, requested, *, retry=False):
     """Local registration is authoritative. Repository content may only request a warning."""
     pending = {"status": "pending", "reason": "untrusted", "pr": pr.get("number")}
     try:
@@ -3105,6 +3105,18 @@ def after_merge(project, worktrees, remote, pr, base_oid, requested):
             return pending
         pending["reason"] = "merge_unverified"
         event = hook_event(project, repo, pr, base_oid)
+        if retry:
+            pending["reason"] = "source_disposition_unknown"
+            receipt = root / f"pr-{event['pr']}-{event['mergeCommit']}.json"
+            if receipt.is_file():
+                prior = json.loads(receipt.read_text(encoding="utf-8"))["event"]
+                if any(prior[k] != event[k] for k in ("repository", "branch", "pr", "mergeCommit")):
+                    return pending
+            else:
+                ref = "refs/heads/" + pr["headRefName"]
+                if (git(project, "show-ref", "--verify", "--quiet", ref).returncode != 1
+                        or require_git_success(project, "source_check_failed", "ls-remote", "--heads", remote, ref).stdout.strip()):
+                    return pending
         pending["reason"] = "untrusted"
         roots = [Path(item["path"]).resolve() for item in worktrees]
         for path in (python, receiver, registration):
@@ -3148,8 +3160,35 @@ def report_hook(hook, primary):
         print(f"after_merge_retry: {hook['nextCommand']}")
 
 
+def retry_notification(project, args):
+    """Isolate retries from every branch mutation and normal cleanup recovery hint."""
+    try:
+        config = load_config(project)
+        pr = view_pr_for_cleanup(project, str(args.pr))
+        source, branch = require_cleanup_pr_fields(pr)
+        trees = list_worktrees(project)
+        if (not trees or normalized_path(trees[0]["path"]) != normalized_path(project)
+                or args.remove_worktree or pr.get("state") != "MERGED" or source == branch
+                or require_git_success(project, "git_status_failed", "status", "--short").stdout.strip()):
+            raise ValueError("not ready")
+        remote = remote_for_base_branch(config, branch)
+        oid = remote_branch_snapshot(project, remote, branch)
+        if (head_oid(project) != oid or require_git_success(
+                project, "git_local_base_check_failed", "rev-parse", "refs/heads/" + branch).stdout.strip() != oid):
+            raise ValueError("not synced")
+        hook = after_merge(project, trees, remote, pr, oid, True, retry=True)
+    except (OSError, PrFlowError, ValueError, yaml.YAMLError):
+        print("after_merge: pending (check merged PR and clean, synced primary worktree)")
+        print("after_merge_retry: " + command_next_command("cleanup", project, args))
+        return 1
+    report_hook(hook, project)
+    return 0 if hook["status"] == "complete" else 1
+
+
 def run_cleanup(args: argparse.Namespace) -> int:
     project = resolve_project(args.project)
+    if getattr(args, "notify_only", False):
+        return retry_notification(project, args)
     try:
         config = load_config(project)
         if toolchain_upgrade_available(project):
@@ -3222,15 +3261,6 @@ def run_cleanup(args: argparse.Namespace) -> int:
         details["remote"] = remote
         base_oid = remote_branch_snapshot(project, remote, base_ref)
         details["baseCommit"] = base_oid
-        if getattr(args, "notify_only", False):
-            # Never revisit source branches on redelivery: their names may have been reused.
-            if (not target_is_primary or args.remove_worktree or head_oid(project) != base_oid
-                    or require_git_success(project, "git_local_base_check_failed", "rev-parse", base_branch_ref).stdout.strip() != base_oid):
-                return stop(project, args.command, "EXCEPTION_REQUIRED", "notify_requires_synced_primary",
-                            {**details, "reason": "notify_requires_synced_primary"})
-            hook = after_merge(project, worktrees, remote, pr, base_oid, True)
-            report_hook(hook, project)
-            return 0 if hook["status"] == "complete" else 1
         current_branch = require_git_success(project, "git_current_branch_failed", "branch", "--show-current").stdout.strip()
         current_oid = head_oid(project)
         is_detached_base = not current_branch and current_oid == base_oid
