@@ -5828,6 +5828,7 @@ def test_cleanup_without_local_trust_keeps_merge_and_reports_pending(flow_root: 
     )
     assert "status: cleanup_complete" in result.stdout
     assert "after_merge: pending (untrusted)" in result.stdout
+    assert "--notify-only" in result.stdout and str(flow_root / "controller") in result.stdout
     assert "worktree: retained (after_merge)" in result.stdout
     assert json.loads((project / ".pr-flow/last-status.json").read_text())["details"]["afterMerge"]["pr"] == 12
 

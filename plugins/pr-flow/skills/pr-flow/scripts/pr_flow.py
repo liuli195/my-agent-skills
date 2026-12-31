@@ -933,6 +933,8 @@ def command_next_command(command: str, project: Path, args: argparse.Namespace |
     ]
     if command == "cleanup" and args is not None:
         command_args.extend(["--pr", str(getattr(args, "pr", "<number>"))])
+        if getattr(args, "notify_only", False):
+            command_args.append("--notify-only")
     if command == "hotfix" and args is not None:
         command_args.extend(
             ["--target", str(getattr(args, "target", "<target>")), "--authorization-phrase", "REPLACE AUTHORIZATION PHRASE"]
@@ -2999,13 +3001,37 @@ def _windows_job(process: subprocess.Popen) -> tuple[Any, Any]:
         raise
 
 
+def hook_runtime_sha256() -> str:
+    """Pin the isolated interpreter's library, excluding mutable site and bytecode caches."""
+    import sysconfig
+
+    library = Path(sysconfig.get_path("stdlib")).resolve()
+    base = Path(sys.base_prefix).resolve()
+    files = set(base.glob("python*.dll")) | set(base.glob("python*.zip"))
+    for folder in (library, base / "DLLs"):
+        if folder.is_dir():
+            for parent, dirs, names in os.walk(folder):
+                dirs[:] = [d for d in dirs if d not in {"site-packages", "dist-packages", "__pycache__"}]
+                files.update(Path(parent) / name for name in names
+                             if name.endswith((".py", ".pyd", ".dll", ".so", ".zip")))
+    libdir = sysconfig.get_config_var("LIBDIR")
+    shared = sysconfig.get_config_var("LDLIBRARY")
+    if libdir and shared and (Path(libdir) / shared).is_file():
+        files.add((Path(libdir) / shared).resolve())
+    digest = hashlib.sha256(sys.version.encode())
+    for path in sorted(files):
+        digest.update(os.fsencode(path.resolve(strict=True)) + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def run_receiver(bundle: Path, python: Path, event: bytes, timeout: int) -> int:
     import signal
 
     env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "USERPROFILE", "HOME",
                                             "LOCALAPPDATA", "APPDATA", "TEMP", "TMP") if key in os.environ}
     proc = subprocess.Popen(
-        [str(python), "-I", "-S", "-B", str(bundle)],
+        [str(python), "-I", "-S", "-B", "-X", f"pycache_prefix={bundle}.cache", str(bundle)],
         cwd=bundle.parent, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=os.name != "nt", creationflags=4 if os.name == "nt" else 0,
     )
@@ -3087,6 +3113,7 @@ def after_merge(project, worktrees, remote, pr, base_oid, requested):
         content = receiver.read_bytes()
         if (registration.read_text(encoding="utf-8") != raw
                 or hashlib.sha256(python.read_bytes()).hexdigest() != trusted["pythonSha256"]
+                or hook_runtime_sha256() != trusted["runtimeSha256"]
                 or hashlib.sha256(content).hexdigest() != trusted["sha256"]):
             return pending
         pending["reason"] = "receipt_unavailable"
@@ -3109,6 +3136,16 @@ def after_merge(project, worktrees, remote, pr, base_oid, requested):
         return {**pending, "reason": "timeout"}
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, IndexError, PrFlowError):
         return pending
+
+
+def report_hook(hook, primary):
+    if not hook:
+        return
+    print(f"after_merge: {hook['status']} ({hook['reason']})")
+    if hook["status"] == "pending":
+        args = argparse.Namespace(pr=hook["pr"], notify_only=True)
+        hook["nextCommand"] = command_next_command("cleanup", Path(primary), args)
+        print(f"after_merge_retry: {hook['nextCommand']}")
 
 
 def run_cleanup(args: argparse.Namespace) -> int:
@@ -3185,6 +3222,15 @@ def run_cleanup(args: argparse.Namespace) -> int:
         details["remote"] = remote
         base_oid = remote_branch_snapshot(project, remote, base_ref)
         details["baseCommit"] = base_oid
+        if getattr(args, "notify_only", False):
+            # Never revisit source branches on redelivery: their names may have been reused.
+            if (not target_is_primary or args.remove_worktree or head_oid(project) != base_oid
+                    or require_git_success(project, "git_local_base_check_failed", "rev-parse", base_branch_ref).stdout.strip() != base_oid):
+                return stop(project, args.command, "EXCEPTION_REQUIRED", "notify_requires_synced_primary",
+                            {**details, "reason": "notify_requires_synced_primary"})
+            hook = after_merge(project, worktrees, remote, pr, base_oid, True)
+            report_hook(hook, project)
+            return 0 if hook["status"] == "complete" else 1
         current_branch = require_git_success(project, "git_current_branch_failed", "branch", "--show-current").stdout.strip()
         current_oid = head_oid(project)
         is_detached_base = not current_branch and current_oid == base_oid
@@ -3473,8 +3519,10 @@ def run_cleanup(args: argparse.Namespace) -> int:
         hook = after_merge(project, worktrees, remote, pr, base_oid, config.get("afterMerge") is True)
         if hook:
             details["afterMerge"] = hook
+            report_hook(hook, primary_worktree["path"])
         removed = False
-        retain_for_hook = remove_requested and hook is not None and not hook.get("receipt")
+        retain_for_hook = (remove_requested and hook is not None and not hook.get("receipt")
+                           and not retain_primary_worktree and not retain_active_worktree)
         if retain_for_hook:
             details["worktreeRetention"] = {"status": "retained", "reason": "after_merge"}
         elif remove_requested:
@@ -3483,7 +3531,13 @@ def run_cleanup(args: argparse.Namespace) -> int:
             elif retain_active_worktree:
                 details["worktreeRetention"] = {"status": "retained", "reason": "active_session"}
             else:
-                remove_worktree(project, project)
+                try:
+                    remove_worktree(project, project)
+                except PrFlowError as exc:
+                    if hook:
+                        exc.details["completedBeforeRemoval"] = {**details, "sourceBranchDisposed": True}
+                        exc.details.setdefault("recovery", "Resolve worktree removal only; do not repeat branch deletion.")
+                    raise
                 details["worktreeRemoved"] = True
                 removed = True
         if not removed:
@@ -3491,10 +3545,6 @@ def run_cleanup(args: argparse.Namespace) -> int:
         print("status: cleanup_complete")
         print(f"head: {base_oid}")
         print(f"deleted: {head_ref}")
-        if hook:
-            print(f"after_merge: {hook['status']} ({hook['reason']})")
-            if hook["status"] == "pending":
-                print(f"after_merge_retry: cleanup --pr {hook['pr']} (from the main worktree)")
         if retain_for_hook:
             print("worktree: retained (after_merge)")
         elif retain_primary_worktree:
@@ -3535,6 +3585,7 @@ def build_parser() -> argparse.ArgumentParser:
         if command == "cleanup":
             subparser.add_argument("--project", type=Path, required=True)
             subparser.add_argument("--pr", required=True)
+            subparser.add_argument("--notify-only", action="store_true")
         if command == "hotfix":
             subparser.add_argument("--project", type=Path, required=True)
             subparser.add_argument("--target", required=True)

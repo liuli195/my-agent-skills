@@ -106,6 +106,7 @@ class TestPrFlow:
         exe = Path(sys._base_executable).resolve()
         (root / "trust.json").write_text(json.dumps(dict(
             python=str(exe), pythonSha256=hashlib.sha256(exe.read_bytes()).hexdigest(),
+            runtimeSha256=module.hook_runtime_sha256(),
             sha256=hashlib.sha256(bundle.read_bytes()).hexdigest(), timeoutSeconds=10,
             repository="example/test", branch="main", remote=url)))
         args = ["cleanup", "--project", str(project), "--pr", "12"]
@@ -114,8 +115,15 @@ class TestPrFlow:
         assert json.loads((root / "received").read_bytes()) == dict(
             repository="example/test", branch="main", pr=12, mergeCommit=oid, head=oid)
         (root / "received").unlink()
+        _git(project, "branch", "feature/example")
+        _git(project, "push", "origin", "feature/example")
+        result = invoke_pr_flow(args + ["--notify-only"], module=module)
+        assert result.returncode == 0 and (root / "received").exists()
+        assert _git(project, "ls-remote", "origin", "refs/heads/feature/example").startswith(oid)
+        assert _git(project, "rev-parse", "refs/heads/feature/example") == oid
+        (root / "received").unlink()
         bundle.write_bytes(b"changed")
-        result = invoke_pr_flow(args, module=module)
+        result = invoke_pr_flow(args + ["--notify-only"], module=module)
         assert "after_merge: pending (untrusted)" in result.stdout and not (root / "received").exists()
 
     def test_installed_workflow_syncs_and_completes_independent_worktrees(self, tmp_path: Path) -> None:
