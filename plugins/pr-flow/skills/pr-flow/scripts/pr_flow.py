@@ -2948,6 +2948,169 @@ def run_hotfix(args: argparse.Namespace) -> int:
         return stop(status_project_for_error(project, exc), args.command, "EXCEPTION_REQUIRED", exc.reason, exc.details)
 
 
+# Same suspended-launch and kill-on-close contract as build_and_verify_runner.
+# The standalone plugin cannot import another plugin's private modules.
+def _windows_job(process: subprocess.Popen) -> tuple[Any, Any]:
+    # Spawn suspended, assign before resuming: descendants cannot escape the job
+    # in the gap between process creation and assignment.
+    import ctypes
+    from ctypes import wintypes
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [("processTime", ctypes.c_int64), ("jobTime", ctypes.c_int64),
+                    ("flags", wintypes.DWORD), ("minWorkingSet", ctypes.c_size_t),
+                    ("maxWorkingSet", ctypes.c_size_t), ("activeProcesses", wintypes.DWORD),
+                    ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+                    ("scheduling", wintypes.DWORD)]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint64) for name in
+                    ("readOps", "writeOps", "otherOps", "readBytes", "writeBytes", "otherBytes")]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [("basic", BasicLimits), ("io", IoCounters),
+                    ("processMemory", ctypes.c_size_t), ("jobMemory", ctypes.c_size_t),
+                    ("peakProcessMemory", ctypes.c_size_t), ("peakJobMemory", ctypes.c_size_t)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not kernel.AssignProcessToJobObject(job, wintypes.HANDLE(int(process._handle))):
+            raise ctypes.WinError(ctypes.get_last_error())
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        if ntdll.NtResumeProcess(wintypes.HANDLE(int(process._handle))) != 0:
+            raise OSError("cannot_resume_owned_process")
+        return kernel, job
+    except BaseException:
+        kernel.CloseHandle(job)
+        raise
+
+
+def run_receiver(bundle: Path, python: Path, event: bytes, timeout: int) -> int:
+    import signal
+
+    env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "USERPROFILE", "HOME",
+                                            "LOCALAPPDATA", "APPDATA", "TEMP", "TMP") if key in os.environ}
+    proc = subprocess.Popen(
+        [str(python), "-I", "-S", "-B", str(bundle)],
+        cwd=bundle.parent, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=os.name != "nt", creationflags=4 if os.name == "nt" else 0,
+    )
+    job = None
+    try:
+        if os.name == "nt":
+            job = _windows_job(proc)
+        proc.communicate(event, timeout=timeout)
+        return proc.returncode
+    finally:
+        if job:
+            job[0].CloseHandle(job[1])
+        elif os.name != "nt":
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        elif proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def hook_event(project, repo, pr, base_oid):
+    number = pr["number"]
+    if type(number) is not int or number < 1:
+        raise ValueError("invalid number")
+    result, _, _ = gh_pr_view(project, "pr", "view", str(number), "--repo", "github.com/" + repo,
+                              "--json", "url,state,headRefName,baseRefName,mergeCommit")
+    current = parse_pr_result(result)
+    merge = current["mergeCommit"]["oid"]
+    if (result.returncode or current["url"] != f"https://github.com/{repo}/pull/{number}"
+            or current["state"] != "MERGED" or current["baseRefName"] != pr["baseRefName"]
+            or current["headRefName"] != pr["headRefName"] or not re.fullmatch("[0-9a-f]{40}", merge)
+            or git(project, "--no-replace-objects", "merge-base", "--is-ancestor", merge, base_oid).returncode):
+        raise ValueError("merge not confirmed")
+    return {"repository": repo, "branch": pr["baseRefName"], "pr": number,
+            "mergeCommit": merge, "head": base_oid}
+
+
+def hook_receipt(root, event, status):
+    target = root / f"pr-{event['pr']}-{event['mergeCommit']}.json"
+    with tempfile.NamedTemporaryFile(dir=root, delete=False) as stream:
+        stream.write(json.dumps({"event": event, "status": status}).encode())
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(stream.name, target)
+    return target.name
+
+
+def after_merge(project, worktrees, remote, pr, base_oid, requested):
+    """Local registration is authoritative. Repository content may only request a warning."""
+    pending = {"status": "pending", "reason": "untrusted", "pr": pr.get("number")}
+    try:
+        primary = worktrees[0]["path"]
+        root = Path.home() / ".pr-flow/after-merge" / stable_key(normalized_path(primary))
+        registration = root / "trust.json"
+        try:
+            raw = registration.read_text(encoding="utf-8")
+            trusted = json.loads(raw)
+        except FileNotFoundError:
+            return pending if requested else None
+        url = require_git_success(project, "remote_read_failed", "remote", "get-url", remote).stdout.strip()
+        repo = trusted["repository"]
+        if (not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", repo)
+                or url != trusted["remote"] or pr["baseRefName"] != trusted["branch"]
+                or url not in {f"https://github.com/{repo}.git", f"https://github.com/{repo}", f"git@github.com:{repo}.git"}):
+            return {**pending, "reason": "repository_mismatch"}
+        python = Path(trusted["python"])
+        receiver = root / "receiver.pyz"
+        timeout = trusted["timeoutSeconds"]
+        if (not python.is_absolute() or type(timeout) is not int or not 1 <= timeout <= 3600
+                or python != Path(sys._base_executable).resolve()):
+            return pending
+        pending["reason"] = "merge_unverified"
+        event = hook_event(project, repo, pr, base_oid)
+        pending["reason"] = "untrusted"
+        roots = [Path(item["path"]).resolve() for item in worktrees]
+        for path in (python, receiver, registration):
+            if path.resolve(strict=True) != path or any(path.is_relative_to(tree) for tree in roots):
+                return pending
+        content = receiver.read_bytes()
+        if (registration.read_text(encoding="utf-8") != raw
+                or hashlib.sha256(python.read_bytes()).hexdigest() != trusted["pythonSha256"]
+                or hashlib.sha256(content).hexdigest() != trusted["sha256"]):
+            return pending
+        pending["reason"] = "receipt_unavailable"
+        pending["receipt"] = hook_receipt(root, event, "pending")
+        pending["reason"] = "receiver_failed"
+        # Run only the bytes we verified, never reopen a replaceable entry point.
+        with tempfile.NamedTemporaryFile(dir=root, suffix=".pyz", delete=False) as stream:
+            stream.write(content)
+        bundle = Path(stream.name)
+        try:
+            code = run_receiver(bundle, python, json.dumps(event).encode(), timeout)
+        finally:
+            bundle.unlink(missing_ok=True)
+        if code:
+            return {**pending, "exitCode": code}
+        pending["reason"] = "receipt_unavailable"
+        hook_receipt(root, event, "complete")
+        return {**pending, "status": "complete", "reason": "delivered"}
+    except subprocess.TimeoutExpired:
+        return {**pending, "reason": "timeout"}
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, IndexError, PrFlowError):
+        return pending
+
+
 def run_cleanup(args: argparse.Namespace) -> int:
     project = resolve_project(args.project)
     try:
@@ -3307,8 +3470,14 @@ def run_cleanup(args: argparse.Namespace) -> int:
         details["currentHead"] = final_head_oid
         details["localBaseCommit"] = final_base_oid
         details["baseCheckout"] = base_checkout
+        hook = after_merge(project, worktrees, remote, pr, base_oid, config.get("afterMerge") is True)
+        if hook:
+            details["afterMerge"] = hook
         removed = False
-        if remove_requested:
+        retain_for_hook = remove_requested and hook is not None and not hook.get("receipt")
+        if retain_for_hook:
+            details["worktreeRetention"] = {"status": "retained", "reason": "after_merge"}
+        elif remove_requested:
             if retain_primary_worktree:
                 details["worktreeRetention"] = {"status": "retained", "reason": "primary_worktree"}
             elif retain_active_worktree:
@@ -3322,7 +3491,13 @@ def run_cleanup(args: argparse.Namespace) -> int:
         print("status: cleanup_complete")
         print(f"head: {base_oid}")
         print(f"deleted: {head_ref}")
-        if retain_primary_worktree:
+        if hook:
+            print(f"after_merge: {hook['status']} ({hook['reason']})")
+            if hook["status"] == "pending":
+                print(f"after_merge_retry: cleanup --pr {hook['pr']} (from the main worktree)")
+        if retain_for_hook:
+            print("worktree: retained (after_merge)")
+        elif retain_primary_worktree:
             print("worktree: retained (primary worktree)")
         elif retain_active_worktree:
             print("worktree: retained (active session)")
