@@ -59,6 +59,81 @@ def _pr_write_toolchain_cli(bin_dir: Path, reports: dict[str, dict[str, object]]
 
 
 class TestPrFlow:
+    def test_cleanup_delivers_only_the_confirmed_event(self, tmp_path: Path, monkeypatch) -> None:
+        import zipfile
+        from tests.support.command_stubs import CommandStub
+        from tests.support.pr_flow_invocation import invoke_pr_flow
+
+        cases = importlib.import_module("tests.test_pr_flow_cli")
+        module = cases.load_pr_flow_module()
+        project = tmp_path / "work"
+        project.mkdir()
+        _git(project, "init", "--initial-branch=main")
+        cases.write_minimal_pr_flow_config(project)
+        (project / ".gitignore").write_text(".pr-flow/last-status.json\n.pr-flow/runs/\n")
+        _git(project, "add", ".")
+        _git(project, "-c", "user.name=Test", "-c", "user.email=t@example.invalid", "commit", "-m", "base")
+        oid = _git(project, "rev-parse", "HEAD")
+        remote = tmp_path / "remote.git"
+        _git(tmp_path, "init", "--bare", str(remote))
+        _git(project, "remote", "add", "origin", str(remote))
+        _git(project, "push", "origin", "main")
+        # Only external identities are substituted. No platform access in routine checks.
+        url = "https://github.com/example/test.git"
+        real_git = module.git
+        def git(path, *args):
+            if args == ("remote", "get-url", "origin"):
+                return subprocess.CompletedProcess(args, 0, url, "")
+            return real_git(path, *args)
+
+        monkeypatch.setattr(module, "git", git)
+        pr = json.loads(cases.cleanup_pr_view_json())
+        gh = CommandStub()
+        gh.add(["pr", "view", "12", "--json", "number,state,headRefName,baseRefName,headRepositoryOwner"],
+               stdout=json.dumps(pr))
+        gh.add(["pr", "view", "12", "--repo", "github.com/example/test", "--json",
+                "url,state,headRefName,baseRefName,mergeCommit"],
+               stdout=json.dumps(dict(pr, url="https://github.com/example/test/pull/12", mergeCommit={"oid": oid})))
+        monkeypatch.setattr(module, "gh", gh)
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        monkeypatch.setenv("HOOK_PRIVATE_TEST", "hidden")
+        root = tmp_path / ".pr-flow/after-merge" / hashlib.sha256(os.path.normcase(str(project.resolve())).encode()).hexdigest()
+        root.mkdir(parents=True)
+        bundle = root / "receiver.pyz"
+        with zipfile.ZipFile(bundle, "w") as package:
+            package.writestr("__main__.py", "import os,sys,pathlib\nassert 'HOOK_PRIVATE_TEST' not in os.environ\n"
+                              "print('head: fake')\npathlib.Path('received').write_bytes(sys.stdin.buffer.read())")
+        exe = Path(sys._base_executable).resolve()
+        (root / "trust.json").write_text(json.dumps(dict(
+            python=str(exe), pythonSha256=hashlib.sha256(exe.read_bytes()).hexdigest(),
+            runtimeSha256=module.hook_runtime_sha256(),
+            sha256=hashlib.sha256(bundle.read_bytes()).hexdigest(), timeoutSeconds=10,
+            repository="example/test", branch="main", remote=url)))
+        args = ["cleanup", "--project", str(project), "--pr", "12"]
+        result = invoke_pr_flow(args, module=module)
+        assert "after_merge: complete" in result.stdout and "head: fake" not in result.stdout, result
+        assert json.loads((root / "received").read_bytes()) == dict(
+            repository="example/test", branch="main", pr=12, mergeCommit=oid, head=oid)
+        (root / "received").unlink()
+        _git(project, "branch", "feature/example")
+        _git(project, "push", "origin", "feature/example")
+        receipt = root / f"pr-12-{oid}.json"
+        previous = receipt.read_bytes()
+        receipt.unlink()
+        blocked = invoke_pr_flow(args + ["--notify-only"], module=module)
+        assert blocked.returncode and "source_disposition_unknown" in blocked.stdout
+        assert not (root / "received").exists()
+        receipt.write_bytes(previous)
+        _git(project, "worktree", "add", str(tmp_path / "other"), "feature/example")
+        result = invoke_pr_flow(args + ["--notify-only"], module=module)
+        assert result.returncode == 0 and (root / "received").exists()
+        assert _git(project, "ls-remote", "origin", "refs/heads/feature/example").startswith(oid)
+        assert _git(project, "rev-parse", "refs/heads/feature/example") == oid
+        (root / "received").unlink()
+        bundle.write_bytes(b"changed")
+        result = invoke_pr_flow(args + ["--notify-only"], module=module)
+        assert "after_merge: pending (untrusted)" in result.stdout and not (root / "received").exists()
+
     def test_installed_workflow_syncs_and_completes_independent_worktrees(self, tmp_path: Path) -> None:
         cases = importlib.import_module("tests.test_pr_flow_cli")
         installed = tmp_path / "installed cache" / "pr-flow"

@@ -718,6 +718,8 @@ def run_cleanup_in_process(
     pr_stdout: str,
     git_responses: list[tuple[list[str], str, int]] | None = None,
     remove_worktree: bool = False,
+    after_merge: bool = False,
+    hook_remote: str | None = None,
 ) -> tuple[Path, subprocess.CompletedProcess[str]]:
     from tests.support.command_stubs import CommandStub
     from tests.support.pr_flow_invocation import invoke_pr_flow
@@ -729,9 +731,14 @@ def run_cleanup_in_process(
     if remove_worktree:
         controller.mkdir()
     write_minimal_pr_flow_config(project)
+    if after_merge:
+        path = project / ".pr-flow/config.yaml"
+        path.write_text(path.read_text(encoding="utf-8") + "\nafterMerge: true\n", encoding="utf-8")
     gh_stub = CommandStub(body_reader=read_body_file)
     gh_stub.add(["pr", "view", "12", "--json", "number,state,headRefName,baseRefName,headRepositoryOwner"], stdout=pr_stdout)
     git_stub = CommandStub(body_reader=read_body_file, consume=True)
+    if hook_remote:
+        git_stub.add(["remote", "get-url", "origin"], stdout=hook_remote)
     for args, stdout, returncode in git_responses or []:
         git_stub.add(args, stdout=stdout, returncode=returncode)
     pr = json.loads(pr_stdout)
@@ -5793,6 +5800,37 @@ def test_cleanup_retries_source_deletion_from_synced_base(flow_root: Path, monke
     status = json.loads((project / ".pr-flow" / "last-status.json").read_text(encoding="utf-8"))
     assert status["details"]["currentBranch"] == "main"
     assert ("push", "origin", "--delete", "feature/example") in git_stub.calls
+
+
+def test_cleanup_rejects_different_remote_before_launch(flow_root: Path, monkeypatch) -> None:
+    module = load_pr_flow_module()
+    home = flow_root / "private"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    root = home / ".pr-flow/after-merge" / module.stable_key(module.normalized_path(flow_root / "project"))
+    trust = root / "trust.json"
+    real_read = Path.read_text
+    def read(path, **kwargs):
+        if path == trust:
+            return json.dumps({"repository": "example/test", "branch": "main", "remote": "https://github.com/example/test.git"})
+        return real_read(path, **kwargs)
+    monkeypatch.setattr(Path, "read_text", read)
+    _, result = run_cleanup_in_process(
+        flow_root, monkeypatch, pr_stdout=cleanup_pr_view_json(), hook_remote="https://github.com/other/test.git",
+    )
+    assert "after_merge: pending (repository_mismatch)" in result.stdout
+
+
+def test_cleanup_without_local_trust_keeps_merge_and_reports_pending(flow_root: Path, monkeypatch) -> None:
+    monkeypatch.setattr(Path, "home", lambda: flow_root.parent / "__unconfigured__")
+    monkeypatch.setattr(load_pr_flow_module(), "find_orca_worktree_id", lambda *_: None)
+    project, result = run_cleanup_in_process(
+        flow_root, monkeypatch, pr_stdout=cleanup_pr_view_json(), after_merge=True, remove_worktree=True,
+    )
+    assert "status: cleanup_complete" in result.stdout
+    assert "after_merge: pending (untrusted)" in result.stdout
+    assert "--notify-only" in result.stdout and str(flow_root / "controller") in result.stdout
+    assert "worktree: retained (after_merge)" in result.stdout
+    assert json.loads((project / ".pr-flow/last-status.json").read_text())["details"]["afterMerge"]["pr"] == 12
 
 
 def test_cleanup_returns_to_latest_base_and_deletes_source_branches(flow_root: Path, monkeypatch) -> None:
