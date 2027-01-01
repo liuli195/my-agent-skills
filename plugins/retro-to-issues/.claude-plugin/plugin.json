@@ -1,0 +1,6 @@
+{
+  "name": "retro-to-issues",
+  "version": "2.9.9",
+  "description": "问题分级、复盘去重与任务跟踪",
+  "skills": "./skills"
+}
