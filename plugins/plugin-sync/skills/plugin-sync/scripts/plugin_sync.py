@@ -438,7 +438,7 @@ def replace_bytes(path, original, target):
     temporary = None
     try:
         if (path.read_bytes() if path.exists() else None) != original:
-            raise ValueError("local record changed; prepare again")
+            raise ValueError(f"{path}: content changed before write; prepare again")
         if target is None:
             path.unlink()
             return
@@ -448,8 +448,12 @@ def replace_bytes(path, original, target):
             f.flush()
             os.fsync(f.fileno())
         if read_optional(path) != original:
-            raise ValueError("local record changed during write")
-        temporary.replace(path)
+            raise ValueError(f"{path}: content changed during write")
+        if original is None:
+            # Atomic create: do not replace a competing writer's new file.
+            os.link(temporary, path)
+        else:
+            temporary.replace(path)
     finally:
         if temporary is not None and temporary.exists():
             temporary.unlink()
@@ -504,7 +508,7 @@ def development_roots(project, market):
             raise ValueError(f"duplicate or wrong development source: {name}")
         roots[name] = project / folder / name
     if roots.keys() != registry.keys():
-        raise ValueError("missing development source")
+        raise ValueError(f"{project / '.agents/plugins/marketplace.json'}: missing {sorted(registry.keys() - roots.keys())}")
     return roots
 
 
@@ -527,13 +531,24 @@ def package_files(root):
 
 
 def hashes(files):
-    return {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
+    return {k: hashlib.sha256(v).hexdigest() for k, v in sorted(files.items())}
+
+
+def file_difference(root, expected, actual):
+    for key in sorted(expected.keys() | actual.keys()):
+        if key not in actual:
+            return f"missing {root / key}"
+        if key not in expected:
+            return f"unexpected {root / key}"
+        if actual[key] != expected[key]:
+            return f"changed {root / key}"
+    return f"source or metadata changed at {root}"
 
 
 def package_record(root, name, files, expected=None):
     digests = hashes(files)
     if expected is not None and digests != expected:
-        raise ValueError(f"package content mismatch: {name}")
+        raise ValueError(f"package content mismatch: {file_difference(root, expected, digests)}")
     meta = json.loads(files[".codex-plugin/plugin.json"])
     if meta["name"] != name:
         raise ValueError(f"package name mismatch: {name}")
@@ -555,9 +570,11 @@ def development_packages():
     import runpy
     project = check_path(MAIN_PROJECT)
     if (Path(source_git("rev-parse", "--show-toplevel")) != project
-            or source_git("remote", "get-url", "origin").removesuffix(".git") != "https://github.com/liuli195/my-agent-skills"
-            or source_git("status", "--porcelain", "-uall", "--", "plugins", ".agents/plugins", ".release-flow")):
-        raise ValueError("unexpected or changed main source")
+            or source_git("remote", "get-url", "origin").removesuffix(".git") != "https://github.com/liuli195/my-agent-skills"):
+        raise ValueError(f"unexpected main source: {project}")
+    changed = source_git("status", "--porcelain", "-uall", "--", "plugins", ".agents/plugins", ".release-flow")
+    if changed:
+        raise ValueError(f"changed main source: {project}: {changed}")
     commit = source_git("rev-parse", "HEAD")
     roots = development_roots(project, read_json(project / ".agents/plugins/marketplace.json"))
     packages = {}
@@ -566,6 +583,8 @@ def development_packages():
         source = project / "plugins" / name
         proof = None
         if root != source:
+            if ".development-package.json" not in files:
+                raise ValueError(f"missing {root / '.development-package.json'}")
             proof = json.loads(files.pop(".development-package.json"))
             api = runpy.run_path(str(source / "python/management.py"))
             try:
@@ -576,11 +595,17 @@ def development_packages():
             if (proof["format"] != 1 or Path(proof["sourceRoot"]) != project
                     or proof["packageDirectory"] != f"plugins/{name}" or proof["files"] != expected
                     or proof["implementationIdentity"] != identity):
-                raise ValueError(f"development proof mismatch: {name}")
+                raise ValueError(f"development proof mismatch: {root / '.development-package.json'}")
         else:
             tracked = source_git("ls-files", "-z", "--", f"plugins/{name}").rstrip("\0").split("\0")
-            if {item.removeprefix(f"plugins/{name}/") for item in tracked} != files.keys():
-                raise ValueError(f"development file list mismatch: {name}")
+            inventory = {item.removeprefix(f"plugins/{name}/") for item in tracked}
+            if not files:
+                raise ValueError(f"missing development package: {root}")
+            if inventory != files.keys():
+                missing = inventory - files.keys()
+                if missing:
+                    raise ValueError(f"missing development resource: {root / min(missing)}")
+                raise ValueError(f"unexpected development resource: {root / min(files.keys() - inventory)}")
             expected = None
         record = package_record(root, name, files, expected)
         other = json.loads(files[".claude-plugin/plugin.json"])
@@ -674,7 +699,7 @@ def merge_skills(config, packages, occupied):
                 raise ValueError(f"unowned or duplicate path: {root}")
             for name in skills:
                 if name.casefold() in names:
-                    raise ValueError(f"duplicate skill: {name}")
+                    raise ValueError(f"duplicate skill: {name} at {root}")
                 names.add(name.casefold())
             paths.add(Path(root))
             added.append({"path": root})
@@ -735,61 +760,85 @@ def enable_skills(state, config, packages, occupied, apply, verify):
     saved = json_object(state_raw)
     previous = client_record(saved, config)
     if previous is not None and previous["packages"] != packages:
-        raise ValueError("recorded sources changed; first enable cannot switch")
+        old = previous["packages"]
+        for name in sorted(old.keys() | packages.keys()):
+            if old.get(name) != packages.get(name):
+                prior, new = old.get(name, {}), packages.get(name, {})
+                root = Path(new.get("path", prior.get("path", str(config))))
+                detail = file_difference(root, prior.get("files", {}), new.get("files", {}))
+                raise ValueError(f"{state}: {name}: {detail}; first enable cannot switch")
     if previous is not None and previous["status"] == "verified":
         current = json_object(config_raw)
         owned = previous["entries"]
-        others = list(current["entries"])
+        others = list(current.get("entries", []))
         for entry in owned:
             if others.count(entry) != 1:
-                raise ValueError("managed entry changed or missing")
+                raise ValueError(f"{config}: expected one entry for {entry['path']}, found {others.count(entry)}")
             others.remove(entry)
         if merge_skills({"entries": []}, packages, occupied)["entries"] != owned:
-            raise ValueError("ownership mismatch")
+            raise ValueError(f"{state}: managed entries differ from the package roots for {config}")
         verify()
-        return "unchanged"
+        return "unchanged" if apply else "checked"
 
     if previous is None:
         original, prior_state = config_raw, state_raw
-    elif previous["status"] == "pending":
+    elif previous["status"] in ("pending", "written"):
         original = previous["original"].encode() if previous["original"] is not None else None
         prior_state = previous["priorState"].encode() if previous["priorState"] is not None else None
     else:
-        raise ValueError("unknown local operation")
+        raise ValueError(f"{state}: unknown local operation")
     before = json_object(original)
     planned = merge_skills(before, packages, occupied)
     target = json_bytes(planned)
     record = {"packages": packages, "entries": planned["entries"][len(before.get("entries", [])):],
+              "original": original.decode() if original is not None else None,
               "configSha256": hashlib.sha256(target).hexdigest()}
-    pending = with_record(json_object(prior_state), config, dict(record, status="pending",
-                          original=original.decode() if original is not None else None,
-                          priorState=prior_state.decode() if prior_state is not None else None))
+    recovery = dict(record, priorState=prior_state.decode() if prior_state is not None else None)
+    pending = with_record(json_object(prior_state), config, dict(recovery, status="pending"))
+    written = with_record(json_object(prior_state), config, dict(recovery, status="written"))
     final = with_record(saved, config, dict(record, status="verified"))
-    if previous is not None and (pending != state_raw or config_raw not in (original, target)):
-        raise ValueError("cannot establish interrupted operation ownership")
+    resume = previous is not None and previous["status"] == "written"
+    if previous is not None and (state_raw != (written if resume else pending)
+                                 or config_raw != (target if resume else original)):
+        raise ValueError(f"{state}: cannot prove ownership of interrupted write to {config}")
     if not apply:
         return "pending" if previous else "planned"
     if previous is None:
         replace_bytes(state, state_raw, pending)
+    wrote_config = False
+    active = written if resume else pending
     try:
-        if config_raw != target:
+        if not resume:
             replace_bytes(config, original, target)
-        replace_bytes(state, pending, final)
-        if read_optional(config) != target or read_optional(state) != final:
-            raise ValueError("configuration or record readback failed")
+            wrote_config = True
+            replace_bytes(state, pending, written)
+            active = written
+        if read_optional(config) != target:
+            raise ValueError(f"{config}: configuration differs from planned entries")
+        if read_optional(state) != written:
+            raise ValueError(f"{state}: record differs from planned sources")
         verify()
+        if read_optional(config) != target:
+            raise ValueError(f"{config}: configuration changed during verification")
+        replace_bytes(state, written, final)
+        active = final
+        if read_optional(state) != final or read_optional(config) != target:
+            raise ValueError(f"{state} or {config}: final readback differs from plan")
     except Exception as exc:
-        current = read_optional(config)
-        if current == target:
+        if read_optional(state) != active:
+            raise ValueError(f"{state}: record changed; recovery blocked") from exc
+        if wrote_config:
+            if read_optional(config) != target:
+                raise ValueError(f"{config}: concurrent change; retained {state}") from exc
             replace_bytes(config, target, original)
-        if read_optional(config) != original:
-            raise ValueError("configuration recovery blocked; keep record") from exc
-        actual = read_optional(state)
-        if actual not in (pending, final):
-            raise ValueError("record recovery blocked") from exc
-        replace_bytes(state, actual, prior_state)
-        if read_optional(state) != prior_state:
-            raise ValueError("record recovery failed") from exc
+            if read_optional(config) != original:
+                raise ValueError(f"{config}: original not restored; retained {state}") from exc
+        # An interrupted writer owns the earlier config. Never undo it on a failed retry.
+        restore = state_raw if resume else prior_state
+        if active != restore:
+            replace_bytes(state, active, restore)
+        if read_optional(state) != restore:
+            raise ValueError(f"{state}: record recovery failed") from exc
         raise
     return "applied"
 
@@ -838,15 +887,18 @@ def apply_first_enable(root, files, state, config, old_state, old_config, apply)
 
 
 def skills_command(args):
+    from functools import partial
     home = Path.home()
     config = check_path(home / ".gemini/config/skills.json")
     base = check_path(home / ".gemini/plugin-sync/packages")
     state = check_path(Path(args.state))
     if state == config or state.is_relative_to(base) or state.is_relative_to(MAIN_PROJECT / "plugins"):
         raise ValueError("invalid state path")
-    packages = development_packages()
     old_state, old_config = read_optional(state), read_optional(config)
     saved = client_record(json_object(old_state), config)
+    if bool(args.bundle) != bool(args.evidence) or (not saved and not args.bundle):
+        raise ValueError(f"{state}: missing private --bundle and --evidence for first enable")
+    packages = development_packages()
     approved, = read_json(MAIN_PROJECT / ".release-flow/private-sources.json")["sources"]
     name = approved["name"]
     selection = [f"{k}=dev" for k in packages] + [f"{name}=release"]
@@ -855,26 +907,29 @@ def skills_command(args):
     if args.bundle and args.evidence:
         evidence = read_json(args.evidence)
         record, files = read_private_bundle(Path(args.bundle), evidence, approved, base)
-    elif saved and not args.bundle and not args.evidence:
+    else:
         prior = saved["packages"][name]
         snapshot = prior["snapshot"]
         if not re.fullmatch("[a-f0-9]{64}", snapshot["sha256"]):
             raise ValueError("invalid saved archive identity")
-        files = package_files(base / name / snapshot["sha256"])
+        root = base / name / snapshot["sha256"]
+        files = package_files(root)
+        if hashes(files) != prior["files"]:
+            raise ValueError(file_difference(root, prior["files"], hashes(files)))
         record = private_record(files, snapshot, prior["release"], approved, base)
-    else:
-        raise ValueError("missing private --bundle and --evidence")
     ref = record["source"]
     if (source_git("rev-parse", ref + "^{commit}") != record["snapshot"]["sourceCommit"]
             or json.loads(source_git("show", ref + ":.release-flow/private-sources.json"))["sources"] != [approved]):
         raise ValueError("release tag or approved private source mismatch")
     packages[name] = record
     root = check_path(Path(record["path"]))
-    if root.exists() and package_files(root) != files:
-        raise ValueError("private destination conflict")
+    if root.exists():
+        actual = package_files(root)
+        if actual != files:
+            raise ValueError(f"private destination conflict: {file_difference(root, files, actual)}")
     if saved:
         if not root.exists():
-            raise ValueError("recorded private package missing")
+            raise ValueError(f"recorded private package missing: {root}")
         for key, package in packages.items():
             if key != name:
                 package["commit"] = saved["packages"][key]["commit"]
@@ -885,17 +940,24 @@ def skills_command(args):
     occupied = user_skills(current, config, packages)
 
     def verify():
-        if package_files(root) != files:
-            raise ValueError("private package readback failed")
+        actual = package_files(root)
+        if actual != files:
+            raise ValueError(f"private package readback failed: {file_difference(root, files, actual)}")
         for key, latest in development_packages().items():
             if dict(latest, commit=packages[key]["commit"]) != packages[key]:
-                raise ValueError(f"development package changed during enable: {key}")
+                detail = file_difference(Path(latest["path"]), packages[key]["files"], latest["files"])
+                raise ValueError(f"development package changed during enable: {detail}")
 
-    status = enable_skills(state, config, packages, occupied, False, verify)
-    if args.apply and status != "unchanged":
-        status = apply_first_enable(root, files, state, config, old_state, old_config,
-                                    lambda: enable_skills(state, config, packages, occupied, True, verify))
+    enable = partial(enable_skills, state, config, packages, occupied, verify=verify)
+    if saved and saved["status"] == "verified":
+        status = enable(apply=args.apply)
+    else:
+        status = enable(apply=False)
+        if args.apply:
+            status = apply_first_enable(root, files, state, config, old_state, old_config,
+                                        partial(enable, apply=True))
     print(json.dumps({"status": status, "client": args.client, "config": str(config),
+                      "add": [r for p in packages.values() for r in p["roots"]] if status == "planned" else [],
                       "packages": {k: {field: v[field] for field in ("source", "version", "path", "roots")}
                                    for k, v in packages.items()}, "sessionVerified": False}))
     return 1 if status == "pending" else 0
@@ -992,7 +1054,11 @@ def main(argv=None):
             print(json.dumps(state, ensure_ascii=False))
         return 0
     except (SwitchError, ValueError, KeyError, OSError, TypeError, AttributeError, zipfile.BadZipFile, tarfile.TarError) as error:
-        print(json.dumps({"status": "blocked", "error": str(error), "accountWrites": 0, "retainedDirectory": str(staging) if staging else None}, ensure_ascii=False))
+        details = {}
+        if args.action == "skills":
+            details = {"config": str(Path.home() / ".gemini/config/skills.json"), "state": args.state,
+                       "bundle": args.bundle, "evidence": args.evidence}
+        print(json.dumps({"status": "blocked", "error": str(error), "accountWrites": 0, "retainedDirectory": str(staging) if staging else None, **details}, ensure_ascii=False))
         return 1
 
 if __name__ == "__main__":

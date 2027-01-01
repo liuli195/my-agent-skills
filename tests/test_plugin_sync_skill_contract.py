@@ -223,6 +223,9 @@ def test_global_entries_preserve_users_and_reject_takeover():
     result = api["merge_skills"](cfg, {"one": package}, set())
     assert result == {"other": True, "entries": [user, {"path": root}]}
     assert cfg["entries"] == [user]
+    other = {"roots": {str(Path.cwd() / "other"): ["a"]}}
+    with pytest.raises(ValueError, match="duplicate skill: a"):
+        api["merge_skills"](cfg, {"one": package, "two": other}, set())
     for config, sources, occupied in [(result, {"one": package}, set()),
                                      (cfg, {"one": package}, {"a"}),
                                      (cfg, {"one": package, "two": package}, set())]:
@@ -231,7 +234,7 @@ def test_global_entries_preserve_users_and_reject_takeover():
 
 
 @pytest.mark.parametrize("existing", [False, True])
-@pytest.mark.parametrize("failure", ["", "record", "readback", "interrupt"])
+@pytest.mark.parametrize("failure", ["", "record", "readback", "interrupt", "after-final", "verify", "final"])
 def test_first_enable_transaction(monkeypatch, existing, failure):
     state, config = Path("record"), Path("config")
     data = {state: b'{"plugins":{"saved":true}}'}
@@ -244,48 +247,71 @@ def test_first_enable_transaction(monkeypatch, existing, failure):
         if len(writes) == 2 and failure == "record":
             writes.append("fault")
             raise OSError("record")
-        if len(writes) == 2 and failure == "interrupt":
+        final = path == state and target and b'"status": "verified"' in target
+        if failure == "final" and final:
+            raise OSError("final")
+        if failure == "interrupt" and "restart" not in writes and final:
             raise KeyboardInterrupt()
         writes.append(path)
         if target is None:
             data.pop(path, None)
         else:
             data[path] = target
+        if failure == "after-final" and final:
+            raise KeyboardInterrupt()
     def read(path):
         if len(writes) == 3 and failure == "readback" and path == config:
             writes.append("fault")
             return b"{}"
         return data.get(path)
-    def run():
+    def run(apply=True):
         sync = skill_api()["enable_skills"]
         monkeypatch.setitem(sync.__globals__, "replace_bytes", replace)
         monkeypatch.setitem(sync.__globals__, "read_optional", read)
-        return sync(state, config, {"a": {"roots": {"root": ["example"]}}}, set(), True, lambda: None)
-    if failure in ("record", "readback"):
+        def verify():
+            record = json.loads(data[state])["skills"]["antigravity"]["config"]
+            assert record["original"] == (before[config].decode() if existing else None)
+            if writes.count(state) < 3:
+                assert record["status"] != "verified"
+            if failure == "verify":
+                raise ValueError("verification failed")
+        return sync(state, config, {"a": {"roots": {"root": ["example"]}}}, set(), apply, verify)
+    assert run(False) == "planned"
+    assert not writes
+    if failure in ("record", "readback", "verify", "final"):
         with pytest.raises((ValueError, OSError)):
             run()
         assert data == before
         return
-    if failure == "interrupt":
+    if failure in ("interrupt", "after-final"):
         with pytest.raises(KeyboardInterrupt):
             run()
         writes.append("restart")
-    assert run() == "applied"
+        assert run(False) == ("checked" if failure == "after-final" else "pending")
+    assert run() == ("unchanged" if failure == "after-final" else "applied")
     assert json.loads(data[config])["entries"] == [{"path":"root"}]
     assert json.loads(data[state])["plugins"]["saved"]
+    assert json.loads(data[state])["skills"]["antigravity"]["config"]["original"] == (
+        before[config].decode() if existing else None)
     assert writes.count(config) == 1
     count = len(writes)
+    assert run(False) == "checked"
     assert run() == "unchanged"
     assert len(writes) == count
 
 
 def test_first_enable_cli_blocks_missing_release_evidence(capsys, monkeypatch):
     main = skill_api()["main"]
+    project = PLUGIN_SYNC_ROOT.parents[3]
+    monkeypatch.setattr(Path, "home", lambda: project / "test-home")
+    monkeypatch.setitem(main.__globals__, "MAIN_PROJECT", project)
     monkeypatch.setitem(main.__globals__, "development_packages", lambda: {})
     monkeypatch.setitem(main.__globals__, "read_optional", lambda path: None)
+    monkeypatch.setitem(main.__globals__, "read_json", lambda path: pytest.fail(f"unexpected read: {path}"))
     assert main(["skills", "--client", "antigravity", "--state", str(Path.cwd() / "test-record.json")]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "blocked" and "bundle" in result["error"]
+    assert result["config"] == str(project / "test-home/.gemini/config/skills.json")
 
 
 def test_failed_first_enable_retracts_only_new_private_package(monkeypatch):
@@ -310,3 +336,82 @@ def test_failed_first_enable_retracts_only_new_private_package(monkeypatch):
     with pytest.raises(OSError):
         method(root, files, Path("state"), Path("config"), None, None, fail)
     assert not events
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_failed_write_never_retracts_competing_configuration(monkeypatch, same):
+    sync = skill_api()["enable_skills"]
+    state, config = Path("record"), Path("config")
+    data, attempts = {}, []
+
+    def replace(path, original, target):
+        if path == config:
+            attempts.append(target)
+            if len(attempts) == 1:
+                data[path] = target if same else b'{"other":1}'
+                raise ValueError("concurrent write")
+        if target is not None:
+            data[path] = target
+        else:
+            data.pop(path, None)
+
+    monkeypatch.setitem(sync.__globals__, "read_optional", data.get)
+    monkeypatch.setitem(sync.__globals__, "replace_bytes", replace)
+    with pytest.raises(ValueError):
+        sync(state, config, {"a": {"roots": {"root": ["example"]}}}, set(), True, lambda: None)
+    assert len(attempts) == 1
+    assert data[config] == (attempts[0] if same else b'{"other":1}')
+    assert state not in data
+
+
+@pytest.mark.parametrize("missing", ["package", "skills/plugin-sync/references/check.md"])
+def test_first_development_inventory_reports_missing_path(monkeypatch, missing):
+    api = skill_api()
+    project = PLUGIN_SYNC_ROOT.parents[3]
+    root = project / "plugins/plugin-sync"
+    files = api["package_files"](root)
+    tracked = "\0".join(f"plugins/plugin-sync/{name}" for name in files)
+    if missing == "package":
+        files.clear()
+    else:
+        del files[missing]
+    calls = []
+    def git(command, *args):
+        calls.append(command)
+        return {"rev-parse": str(project), "remote": "https://github.com/liuli195/my-agent-skills",
+                "status": "", "ls-files": tracked}[command]
+    fn = api["development_packages"]
+    for key, value in {"MAIN_PROJECT": project, "source_git": git, "package_files": lambda path: files,
+                       "development_roots": lambda *_: {"plugin-sync": root}}.items():
+        monkeypatch.setitem(fn.__globals__, key, value)
+    with pytest.raises(ValueError) as error:
+        fn()
+    assert "ls-files" in calls
+    assert str(root if missing == "package" else root / missing) in str(error.value)
+
+
+def test_configuration_changed_during_verification_is_preserved(monkeypatch):
+    sync = skill_api()["enable_skills"]
+    state, config = Path("record"), Path("config")
+    data = {}
+    def replace(path, original, target):
+        assert data.get(path) == original
+        data[path] = target
+    def concurrent_edit():
+        data[config] = b'{"user": true}'
+    monkeypatch.setitem(sync.__globals__, "read_optional", data.get)
+    monkeypatch.setitem(sync.__globals__, "replace_bytes", replace)
+    with pytest.raises(ValueError, match="config: concurrent change"):
+        sync(state, config, {"a": {"roots": {"root": ["example"]}}}, set(), True, concurrent_edit)
+    assert data[config] == b'{"user": true}'
+    record = json.loads(data[state])["skills"]["antigravity"]["config"]
+    assert record["status"] == "written" and record["original"] is None
+    with pytest.raises(ValueError, match="cannot prove ownership"):
+        sync(state, config, {"a": {"roots": {"root": ["example"]}}}, set(), True, lambda: None)
+
+
+def test_archive_and_installed_file_order_produce_identical_receipts():
+    api = skill_api()
+    files = {"LICENSE": b"license", ".codex-plugin/plugin.json": b"{}"}
+    inventory = api["hashes"]
+    assert api["json_bytes"](inventory(files)) == api["json_bytes"](inventory(dict(reversed(files.items()))))
