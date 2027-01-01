@@ -32,7 +32,7 @@
     {
       "name": "retro-to-issues",
       "source": "./plugins/retro-to-issues",
-      "description": "Session retrospective to tracked issues（会话复盘与任务跟踪）"
+      "description": "问题分级、复盘去重与任务跟踪"
     },
     {
       "name": "data-store",
