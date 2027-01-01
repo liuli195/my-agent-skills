@@ -8,6 +8,7 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const packages = [
   {
     name: "plugin-sync",
+    skills: ["plugin-sync"],
     root: resolve(repoRoot, "plugins", "plugin-sync"),
     files: [
       "check.md",
@@ -24,6 +25,7 @@ const packages = [
   },
   {
     name: "retro-to-issues",
+    skills: ["retro-to-issues", "severity-triage"],
     root: resolve(repoRoot, "plugins", "retro-to-issues"),
     files: [],
     references: [],
@@ -42,7 +44,7 @@ test("repository-owned Skill packages keep their portable contracts", async () =
     assert.doesNotMatch(frontmatter, /^disable-model-invocation: true$/m);
     assert.match(frontmatter, expected.description);
     assert.deepEqual((await readdir(expected.root)).sort(), [".claude-plugin", ".codex-plugin", "skills"]);
-    assert.deepEqual(await readdir(resolve(expected.root, "skills")), [expected.name]);
+    assert.deepEqual((await readdir(resolve(expected.root, "skills"))).sort(), expected.skills);
 
     const skillRoot = resolve(expected.root, "skills", expected.name);
     const entries = expected.references.length ? ["SKILL.md", "references"] : ["SKILL.md"];
@@ -66,6 +68,20 @@ test("repository-owned Skill packages keep their portable contracts", async () =
   }
 });
 
+test("Severity Triage is discoverable and read-only", async () => {
+  const root = resolve(repoRoot, "plugins", "retro-to-issues", "skills");
+  const content = await readFile(resolve(root, "severity-triage", "SKILL.md"), "utf8");
+  const frontmatter = content.split("---")[1];
+  assert.match(frontmatter, /^name: severity-triage$/m);
+  assert.match(frontmatter, /^description: .*架构复核.*质量或安全验收.*仓库巡查.*开发反馈.*分级/m);
+  assert.doesNotMatch(frontmatter, /^disable-model-invocation:\s*true\s*$/m);
+  assert.match(content, /只读.*只给建议/);
+  assert.match(content, /不扫描 GitHub.*不建单.*不修复/);
+  assert.match(content, /必验.*缺.*不得判.*通过/);
+  const retro = await readFile(resolve(root, "retro-to-issues", "SKILL.md"), "utf8");
+  assert.match(retro, /7\. 动态优先级评估。\s+- .*\.\.\/severity-triage\/SKILL\.md/);
+});
+
 test("Retro To Issues keeps the review confirmation boundary", async () => {
   const content = await readFile(
     resolve(repoRoot, "plugins", "retro-to-issues", "skills", "retro-to-issues", "SKILL.md"),
@@ -73,6 +89,9 @@ test("Retro To Issues keeps the review confirmation boundary", async () => {
   );
   assert.match(content, /只在用户审阅后写入/);
   assert.match(content, /此步骤只读。不要创建、评论、重新打开、关闭、编辑或打标签。/);
+  const priority = content.match(/7\. 动态优先级评估。([\s\S]*?)8\. 给用户审阅/)?.[1];
+  assert.match(priority, /降低 1 级.*\s+- 调整后最终为 P3 的问题.*仅在本次报告中列为观察项.*不建单.*不写入/);
+  assert.match(priority, /从 P3 升级的问题.*按最终等级.*审阅.*确认/);
   assert.match(content, /用户确认前，不写入 GitHub。/);
   assert.ok(
     content.indexOf("用户确认前，不写入 GitHub。") < content.indexOf("9. 写入已确认记录"),
