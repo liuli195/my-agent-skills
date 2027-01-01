@@ -478,6 +478,7 @@ def isolated_skill_command(monkeypatch, capsys):
     env = main.__globals__
     from contextlib import nullcontext
     monkeypatch.setitem(env, "skills_lock", nullcontext)
+    monkeypatch.setitem(env, "write_lock", nullcontext)
     project = PLUGIN_SYNC_ROOT.parents[3]
     home = project / "fake-user"
     state, config = home / "state.json", home / ".gemini/config/skills.json"
@@ -688,6 +689,7 @@ def test_mixed_command_preserves_unselected_and_rejects_lost_ownership(monkeypat
     env = main.__globals__
     from contextlib import nullcontext
     monkeypatch.setitem(env, "skills_lock", nullcontext)
+    monkeypatch.setitem(env, "write_lock", nullcontext)
     project = PLUGIN_SYNC_ROOT.parents[3]
     home = project / "test-profile"
     monkeypatch.setattr(Path, "home", lambda: home)
@@ -767,13 +769,14 @@ def test_cleanup_only_unused_retired_release(monkeypatch, condition):
         if condition=="changed":
             raise ValueError("changed")
     for k,v in {"read_optional":data.get,"read_json":lambda _:proof,"verify_packages":verify,
-                "package_files":lambda _:files,"remove_known_files":lambda p,_:removed.append(p),
+                "file_identity":lambda p:[1,2],"package_files":lambda _:files,
+                "remove_known_files":lambda p,_,identity:removed.append((p,identity)),
                 "replace_bytes":store}.items():
         monkeypatch.setitem(cleanup.__globals__,k,v)
     monkeypatch.setattr(Path,"exists",lambda p: condition=="not-deleted" if p==root else False)
     if condition=="ok":
         assert cleanup(args,base,state,config,raw,cfg,saved)==0
-        assert removed==[root]
+        assert removed==[(root,[1,2])]
     else:
         with pytest.raises(ValueError):
             cleanup(args,base,state,config,raw,cfg,saved)
@@ -854,7 +857,7 @@ def test_rollback_removes_only_published_packages(monkeypatch, replaced):
     pending = data[state] = api["with_record"]({},cfg,journal)
     for k,v in {"read_optional":data.get,"replace_bytes":lambda p,o,n:data.update({p:n}),
                 "file_identity":lambda p:[1,3 if replaced else 2], "package_files":lambda p:files,
-                "remove_known_files":lambda p,f:removed.append(p)}.items():
+                "remove_known_files":lambda p,f,identity:removed.append((p,identity))}.items():
         monkeypatch.setitem(fn.__globals__,k,v)
     monkeypatch.setattr(Path,"exists",lambda p:p==root and not removed)
     if replaced:
@@ -863,7 +866,7 @@ def test_rollback_removes_only_published_packages(monkeypatch, replaced):
         assert not removed and data[state] == pending
     else:
         fn(state,cfg,data[state],journal,lambda:None,base=base)
-        assert removed == [root]
+        assert removed == [(root,[1,2])]
 
 
 @pytest.mark.parametrize("fault", ["tail", "shared", "ok"])
@@ -1092,7 +1095,7 @@ def test_switch_journal_failure_uses_last_saved_batch(monkeypatch, failure):
         data[path] = new
     for k,v in {"read_optional":data.get, "replace_bytes":replace, "install_private":install,
                 "package_files":installed.__getitem__, "file_identity":lambda p:[1,2],
-                "remove_known_files":lambda p,f:installed.pop(p)}.items():
+                "remove_known_files":lambda p,f,identity:installed.pop(p)}.items():
         monkeypatch.setitem(fn.__globals__,k,v)
     monkeypatch.setattr(Path,"exists",lambda p:p in installed)
     with pytest.raises(ValueError,match="cannot save pending record.*restored and verified"):
@@ -1244,3 +1247,117 @@ def test_interrupted_switch_validates_only_its_own_journal(isolated_skill_comman
     else:
         assert code == 1 and result["status"] == "pending" and data == before and not writes
     assert "account-data" not in journal["priorState"]
+
+
+@pytest.mark.parametrize("swap", ["scan","file","folder"])
+def test_first_cleanup_stops_on_identical_directory_swap(monkeypatch, swap):
+    api = skill_api()
+    fn = api["apply_first_enable"]
+    root = Path.cwd() / "owned"
+    identity = [1,2]
+    files = {"nested/a":b"a", "nested/b":b"b"}
+    scans, removed = [], []
+    def install(path, contents, track):
+        track(path,contents,identity.copy())
+        return True
+    def inventory(path):
+        scans.append(path)
+        if len(scans)==2 and swap=="scan":
+            identity[1] = 3
+        return files
+    def read(path):
+        if swap=="file" and path.name=="b":
+            identity[1] = 3
+        return files[path.relative_to(root).as_posix()]
+    def remove(path):
+        removed.append((identity[1],path))
+        if swap=="folder" and path.name=="b":
+            identity[1] = 3
+    def fail(**kwargs):
+        raise OSError("registration failed")
+    for key,value in {"install_private":install,"package_files":inventory,
+                      "file_identity":lambda p:identity.copy(),"read_optional":lambda p:None}.items():
+        monkeypatch.setitem(fn.__globals__,key,value)
+    monkeypatch.setattr(Path,"exists",lambda p:False)
+    monkeypatch.setattr(Path,"read_bytes",read)
+    monkeypatch.setattr(Path,"unlink",remove)
+    monkeypatch.setattr(Path,"rmdir",remove)
+    with pytest.raises(ValueError,match="retained"):
+        fn(root,files,Path("state"),Path("cfg"),None,None,fail)
+    assert len(scans)==2 and not any(owner==3 for owner,_ in removed)
+
+
+@pytest.mark.parametrize("busy_at", ["lock","replace"])
+def test_busy_record_blocks_pending_retry_before_config(isolated_skill_command, busy_at):
+    run, env, data, writes, state, cfg, _ = isolated_skill_command
+    data[cfg] = b'{"entries":[],"custom":true}'
+    replace = env["replace_bytes"]
+    def interrupt(path,old,new,**kwargs):
+        if path==cfg:
+            raise KeyboardInterrupt()
+        replace(path,old,new,**kwargs)
+    env["replace_bytes"] = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        run(True)
+    env["replace_bytes"] = replace
+    before = dict(data)
+    writes.clear()
+    def busy(path):
+        assert path == state
+        raise OSError("record in use")
+    available = env["write_lock"]
+    def deny_replace(path,old,new,**kwargs):
+        if path==state:
+            raise OSError("record in use")
+        replace(path,old,new,**kwargs)
+    if busy_at == "lock":
+        env["write_lock"] = busy
+    else:
+        env["replace_bytes"] = deny_replace
+    code, report = run(True)
+    assert code==1 and "record in use" in report["error"]
+    assert not writes and data==before
+    env["write_lock"] = available
+    env["replace_bytes"] = replace
+    assert run(True)[1]["status"] == "applied"
+    assert run(True)[1]["status"] == "unchanged"
+    assert writes.count(cfg)==1 and json.loads(data[cfg])["custom"] is True
+
+
+def test_account_and_skills_share_record_lease(isolated_skill_command):
+    from contextlib import contextmanager
+    run, env, data, writes, state, cfg, _ = isolated_skill_command
+    held = set()
+    @contextmanager
+    def lock(path):
+        if path in held:
+            raise ValueError("record in use")
+        held.add(path)
+        try:
+            yield
+        finally:
+            held.remove(path)
+    replace = env["replace_bytes"]
+    def write(path,old,new,**kwargs):
+        if path==cfg:
+            assert state in held and cfg in held
+            with pytest.raises(ValueError,match="record in use"):
+                env["atomic_json"](state,{"receipt":True},data[state])
+        replace(path,old,new,**kwargs)
+    env.update(write_lock=lock,replace_bytes=write)
+    assert run(True)[0]==0
+    assert not held
+    env["atomic_json"](state,{"receipt":True},data[state])
+    assert json.loads(data[state])=={"receipt":True}
+
+def test_legacy_lock_is_preserved_without_writing(monkeypatch):
+    from contextlib import nullcontext
+    fn = skill_api()["atomic_json"]
+    state = Path.cwd()/"record"
+    legacy = state.with_name(state.name+".lock")
+    monkeypatch.setitem(fn.__globals__, "exclusive_lock", lambda path:nullcontext())
+    monkeypatch.setitem(fn.__globals__, "replace_bytes", lambda *a:pytest.fail("unexpected write"))
+    monkeypatch.setattr(Path, "exists", lambda path:path==legacy)
+    monkeypatch.setattr(Path, "unlink", lambda path:pytest.fail("unexpected lock removal"))
+    with pytest.raises(ValueError,match="legacy lock"):
+        fn(state,{"new":True})

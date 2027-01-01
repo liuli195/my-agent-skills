@@ -416,7 +416,8 @@ def read_json(path):
 
 
 def atomic_json(path, value, original=None):
-    replace_bytes(Path(path), original, json_bytes(value))
+    with write_lock(Path(path)):
+        replace_bytes(Path(path), original, json_bytes(value))
 
 
 def json_bytes(value):
@@ -437,9 +438,6 @@ def replace_bytes(path, original, target, before_publish=None, *, expected_id=No
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    lock = path.with_name(path.name + ".lock")
-    with lock.open("x"):
-        pass
     temporary = None
     try:
         if (path.read_bytes() if path.exists() else None) != original:
@@ -466,7 +464,6 @@ def replace_bytes(path, original, target, before_publish=None, *, expected_id=No
     finally:
         if temporary is not None and temporary.exists():
             temporary.unlink()
-        lock.unlink()
 
 
 def skill_name(raw):
@@ -857,7 +854,8 @@ def enable_skills(state, config, packages, occupied, apply, verify, *, initial=N
         require_identity()
     if not apply:
         return "pending" if previous else "planned"
-    if previous is None:
+    if not resume:
+        # A readable pending record may still be held open against replacement on Windows.
         replace_bytes(state, state_raw, pending)
     wrote_config = False
     active = written if resume else pending
@@ -868,6 +866,8 @@ def enable_skills(state, config, packages, occupied, apply, verify, *, initial=N
                 require_identity()
                 config_id = identity
 
+            if read_optional(state) != pending:
+                raise ValueError(f"{state}: pending record changed before configuration write")
             replace_bytes(config, original, target, before_publish=publishing, expected_id=config_id)
             wrote_config = True
             require_identity()
@@ -954,7 +954,7 @@ def apply_first_enable(root, files, state, config, old_state, old_config, apply)
             if (read_optional(state) != old_state or read_optional(config) != old_config
                     or package_files(root) != files or file_identity(root) != identity):
                 raise ValueError(f"recovery blocked; retained {root}: {exc}") from exc
-            remove_known_files(root, files)
+            remove_known_files(root, files, identity)
         raise
 
 
@@ -1166,7 +1166,7 @@ def rollback_switch(state, config, active, journal, check_old, *, base=None):
             if (hashes(files) != item["files"] or file_identity(root) != item["identity"]
                     or read_optional(state) != active or read_optional(config) != original):
                 raise ValueError(f"changed recovery inputs; retained {root}")
-            remove_known_files(root, files)
+            remove_known_files(root, files, item["identity"])
             if root.exists():
                 raise ValueError(f"recovery directory still present: {root}")
         if read_optional(config) != original:
@@ -1423,17 +1423,24 @@ def switch_command(args, state, config, raw, original, saved, base):
     return 0
 
 
-def remove_known_files(root, files):
+def remove_known_files(root, files, identity):
+    def check_directory():
+        if file_identity(check_path(root)) != identity:
+            raise ValueError(f"directory changed; retained {root}")
+
     if package_files(root) != files:
         raise ValueError(f"content changed; retained {root}")
+    check_directory()
     folders = {root}
     for relative, content in files.items():
         target = root / relative
         if target.read_bytes() != content:
             raise ValueError(f"cleanup blocked: {target}")
+        check_directory()
         target.unlink()
         folders.update(p for p in target.parents if p.is_relative_to(root))
     for folder in sorted(folders, key=lambda p: len(p.parts), reverse=True):
+        check_directory()
         folder.rmdir()
 
 
@@ -1453,6 +1460,7 @@ def cleanup_release(args, base, state, config, raw, original, saved):
         raise ValueError(f"missing or stale cleanup approval: {root}")
     records = json_object(raw)
     assert_unused(root, records, config, original)
+    identity = file_identity(root)
     files = package_files(root)
     verify_packages({snap["packageName"]:old}, base)
     if hashes(files) != old["files"] or read_optional(state) != raw or read_optional(config) != original:
@@ -1461,7 +1469,7 @@ def cleanup_release(args, base, state, config, raw, original, saved):
         if read_json(args.unused_proof) != proof or read_optional(state) != raw or read_optional(config) != original:
             raise ValueError(f"cleanup approval or references changed: {root}")
         assert_unused(root, records, config, original)
-        remove_known_files(root, files)
+        remove_known_files(root, files, identity)
         if root.exists() or read_optional(config) != original:
             raise ValueError(f"cleanup incomplete or configuration changed: {root}")
         retired = dict(saved["retired"])
@@ -1475,9 +1483,9 @@ def cleanup_release(args, base, state, config, raw, original, saved):
 
 
 @contextmanager
-def skills_lock():
-    # The OS releases this lock on process exit. Keep a single stable file across retries.
-    path = check_path(Path.home() / ".gemini/plugin-sync/skills.lock")
+def exclusive_lock(path):
+    # The OS releases this lock on process exit. Never remove a shared lock file.
+    check_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as handle:
         try:
@@ -1489,18 +1497,42 @@ def skills_lock():
                 import fcntl
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            raise ValueError(f"cannot acquire exclusive skills lock: {path}: {exc}") from exc
+            raise ValueError(f"cannot acquire exclusive lock: {path}: {exc}") from exc
+        yield
+
+
+def skills_lock():
+    return exclusive_lock(Path.home() / ".gemini/plugin-sync/skills.lock")
+
+
+@contextmanager
+def write_lock(path):
+    path = path.absolute()
+    with exclusive_lock(path.with_name(path.name + ".sync-lock")):
+        legacy = path.with_name(path.name + ".lock")
+        if legacy.exists() or legacy.is_symlink():
+            raise ValueError(f"legacy lock present; verify ownership before retrying: {legacy}")
+        if path.exists() and not os.access(path, os.W_OK):
+            raise ValueError(f"not writable: {path}")
         yield
 
 
 def skills_command(args):
-    from functools import partial
     home = Path.home()
     config = check_path(home / ".gemini/config/skills.json")
     base = check_path(home / ".gemini/plugin-sync/packages")
     state = check_path(Path(args.state))
     if state == config or state.is_relative_to(base) or state.is_relative_to(MAIN_PROJECT / "plugins"):
         raise ValueError("invalid state path")
+    if args.apply:
+        # Reserve the shared account record before changing any managed files.
+        with write_lock(state), write_lock(config):
+            return sync_skills(args, state, config, base)
+    return sync_skills(args, state, config, base)
+
+
+def sync_skills(args, state, config, base):
+    from functools import partial
     old_state, old_config = read_optional(state), read_optional(config)
     saved = client_record(json_object(old_state), config)
     if args.verify_switch:
