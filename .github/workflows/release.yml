@@ -52,6 +52,8 @@ jobs:
           npm ci --prefix source
 
       - name: Validate release plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: >
           python source/plugins/release-flow/skills/release-flow/scripts/release_flow.py
           preflight
@@ -129,6 +131,17 @@ jobs:
         if: env.FIRST_PUBLISH_REQUIRED == 'true'
         run: echo "First npm publication needs npm login, two-factor authentication, and Trusted Publisher preparation; candidates were uploaded."
 
+      - name: Pin previous formal private packages
+        if: env.FIRST_PUBLISH_REQUIRED != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof="$(python source/plugins/tool-lifecycle/private_sources.py --project source --check-tag "$RELEASE_TAG")"
+          [[ "$proof" =~ ^[0-9a-f]{64}$ ]]
+          echo "PRIVATE_PROOF=$proof" >> "$GITHUB_ENV"
+
       - name: Publish verified MySpec npm package
         if: env.FIRST_PUBLISH_REQUIRED != 'true'
         shell: bash
@@ -171,6 +184,8 @@ jobs:
           --authorize-ci-publish
 
       - name: Build complete dot release packages
+        env:
+          GH_TOKEN: ${{ github.token }}
         if: env.FIRST_PUBLISH_REQUIRED != 'true'
         shell: bash
         run: |
@@ -179,7 +194,8 @@ jobs:
           git -C source checkout --detach "refs/tags/$RELEASE_TAG"
           python source/plugins/tool-lifecycle/pack.py snapshots "$RUNNER_TEMP/dot-release-packages" \
             --project source --account-mode RELEASE --release-ref "$RELEASE_TAG"
-          python source/plugins/tool-lifecycle/private_sources.py --project source --output "$RUNNER_TEMP/dot-release-packages"
+          python source/plugins/tool-lifecycle/private_sources.py --project source --output "$RUNNER_TEMP/dot-release-packages" \
+            --expected-check "$PRIVATE_PROOF"
           tar -cf "$RUNNER_TEMP/dot-release-packages.tar" -C "$RUNNER_TEMP/dot-release-packages" .
 
       - name: Upload complete dot release packages

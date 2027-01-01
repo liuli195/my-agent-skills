@@ -629,6 +629,8 @@ def verify_private_files(files, upstream, approved):
     for key in ("repository", "commit", "version", "archiveSha256", "license", "adaptations"):
         if upstream[key] != approved[key]:
             raise ValueError(f"private source mismatch: {key}")
+    if upstream.get("packageVersion") != approved.get("packageVersion"):
+        raise ValueError("private package version mismatch")
     original = dict(files)
     original.pop(".codex-plugin/plugin.json")
     roots = {p.removeprefix("./") for p in approved["skills"]}
@@ -658,16 +660,24 @@ def check_release(snapshot, release):
 def private_record(files, snapshot, release, approved, base):
     name = approved["name"]
     check_release(snapshot, release)
-    if snapshot["version"] != approved["version"] or snapshot["packageName"] != name:
+    version = approved.get("packageVersion", approved["version"])
+    if snapshot["version"] != version or snapshot["packageName"] != name:
         raise ValueError("private release evidence mismatch")
     upstream = snapshot["upstream"]
     if hashlib.sha256(json.dumps(upstream, sort_keys=True).encode()).hexdigest() != snapshot["inputVersion"]:
         raise ValueError("private input mismatch")
     verify_private_files(files, upstream, approved)
     record = package_record(base / name / snapshot["sha256"], name, files)
-    if record["version"] != approved["version"]:
+    if record["version"] != version:
         raise ValueError("private version mismatch")
-    return dict(record, source=snapshot["releaseRef"], snapshot=snapshot, release=release, approved=approved)
+    return dict(record, source=snapshot["releaseRef"], snapshot=snapshot, release=release, approved=approved, modes={})
+
+
+def check_private_tag(record, approved):
+    ref = record["source"]
+    if (source_git("rev-parse", ref + "^{commit}") != record["snapshot"]["sourceCommit"]
+            or json.loads(source_git("show", ref + ":.release-flow/private-sources.json"))["sources"] != [approved]):
+        raise ValueError("release tag or approved private source mismatch")
 
 
 def read_private_bundle(bundle, evidence, approved, base):
@@ -964,7 +974,7 @@ def switch_selection(values, names):
     for value in values or []:
         name, _, mode = value.partition("=")
         if name not in names or mode not in ("dev", "release") or name in result:
-            raise ValueError(f"unknown, private or duplicate selection: {value}")
+            raise ValueError(f"unknown or duplicate selection: {value}")
         result[name] = mode
     if "plugin-sync" in result:
         result["plugin-sync"] = result.pop("plugin-sync")
@@ -1294,10 +1304,9 @@ def verify_packages(packages, base, refresh=()):
             raise ValueError(f"installed release proof changed: {root}")
         if "approved" in saved:
             approved = saved["approved"]
-            if approved["name"] != name or any(
-                    snap["upstream"][field] != approved[field]
-                    for field in ("repository", "commit", "archiveSha256", "version", "license", "adaptations")):
+            if approved["name"] != name or saved.get("modes", {}) != {}:
                 raise ValueError(f"private approval mismatch: {root}")
+            private_record(files, snap, saved["release"], approved, base)
         if os.name != "nt":
             for key in files:
                 if (root / key).stat().st_mode & 0o111 != saved.get("modes", {}).get(key, 0):
@@ -1368,7 +1377,11 @@ def switch_command(args, state, config, raw, original, saved, base):
     private, = [k for k, v in old.items() if "approved" in v]
     if len(old) != 10 or original is None:
         raise ValueError(f"incomplete installation: {state} or {config}")
-    selected = switch_selection(args.select, old.keys() - {private})
+    selected = switch_selection(args.select, old)
+    if selected.get(private) == "dev":
+        raise ValueError("private development source forbidden")
+    if args.previous_bundle and private not in selected:
+        raise ValueError("previous bundle requires a private release selection")
     to_release = [k for k, mode in selected.items() if mode == "release"]
     to_dev = [k for k, mode in selected.items() if mode == "dev"]
     if bool(to_release) != bool(args.bundle) or bool(args.bundle) != bool(args.evidence):
@@ -1392,7 +1405,30 @@ def switch_command(args, state, config, raw, original, saved, base):
             new[name] = dev[name]
     installs = {}
     if to_release:
-        candidates = release_candidates(to_release, Path(args.bundle), read_json(args.evidence), base)
+        evidence = read_json(args.evidence)
+        own = [k for k in to_release if k != private]
+        candidates = release_candidates(own, Path(args.bundle), evidence, base) if own else {}
+        if private in to_release:
+            approved, = read_json(MAIN_PROJECT / ".release-flow/private-sources.json")["sources"]
+            prior = old[private]
+            if approved["name"] != private or prior["approved"]["name"] != private:
+                raise ValueError("unregistered private package")
+            check_private_tag(prior, prior["approved"])
+            if "modes" not in prior:
+                if not args.previous_bundle:
+                    raise ValueError("previous private release bundle required for permission proof")
+                proof, _ = read_private_bundle(Path(args.previous_bundle),
+                    {"release": prior["release"], "expectedSha256": prior["snapshot"]["sha256"]},
+                    prior["approved"], base)
+                if proof != dict(prior, modes={}):
+                    raise ValueError("previous private release proof mismatch")
+                old = {**old, private: proof}
+            candidate, files = read_private_bundle(Path(args.bundle),
+                dict(evidence, expectedSha256=evidence["expectedSha256"][private]), approved, base)
+            check_private_tag(candidate, approved)
+            if version_key(candidate["version"]) < version_key(prior["version"]):
+                raise ValueError("private release downgrade forbidden")
+            candidates[private] = candidate, files
         for name in to_release:
             candidate, files = candidates[name]
             for previous in saved.get("releaseHistory", {}).get(name, {}).values():
@@ -1596,6 +1632,8 @@ def sync_skills(args, state, config, base):
     from functools import partial
     old_state, old_config = read_optional(state), read_optional(config)
     saved = client_record(json_object(old_state), config)
+    if args.previous_bundle and (not saved or saved["status"] != "verified" or not args.select):
+        raise ValueError("previous bundle requires a verified private upgrade")
     if args.verify_switch:
         return verify_switch_child(args, state, config, old_state, old_config, saved, base)
     if saved and saved["status"] == "switching":
@@ -1604,7 +1642,9 @@ def sync_skills(args, state, config, base):
         installed = saved["packages"]
         first_selection = sorted(f"{k}=release" if "approved" in p else f"{k}=dev"
                                  for k, p in installed.items())
-        if (args.refresh or args.cleanup or any("modes" in p for p in installed.values())
+        switched = any("modes" in p and "approved" not in p for p in installed.values())
+        if (args.refresh or args.cleanup or args.previous_bundle or switched or saved.get("releaseHistory")
+                or (not args.bundle and len(installed) == 10)
                 or (args.select and sorted(args.select) != first_selection)):
             return switch_command(args, state, config, old_state, old_config, saved, base)
     if args.refresh or args.cleanup or args.unused_proof:
@@ -1630,10 +1670,10 @@ def sync_skills(args, state, config, base):
         if hashes(files) != prior["files"]:
             raise ValueError(file_difference(root, prior["files"], hashes(files)))
         record = private_record(files, snapshot, prior["release"], approved, base)
-    ref = record["source"]
-    if (source_git("rev-parse", ref + "^{commit}") != record["snapshot"]["sourceCommit"]
-            or json.loads(source_git("show", ref + ":.release-flow/private-sources.json"))["sources"] != [approved]):
-        raise ValueError("release tag or approved private source mismatch")
+    check_private_tag(record, approved)
+    if saved and "modes" not in saved["packages"][name]:
+        # Rechecking an older first-enable record must not silently migrate it.
+        record.pop("modes", None)
     packages[name] = record
     root = check_path(Path(record["path"]))
     if root.exists():
@@ -1694,6 +1734,7 @@ def main(argv=None):
     skills.add_argument("--client", choices=["antigravity"], required=True)
     skills.add_argument("--state", required=True)
     skills.add_argument("--bundle")
+    skills.add_argument("--previous-bundle")
     skills.add_argument("--evidence")
     skills.add_argument("--select", action="append")
     skills.add_argument("--refresh", action="store_true")
