@@ -173,6 +173,7 @@ def test_release_workflow_uploads_complete_packages_after_publication_without_ac
 def test_private_invocation_adaptations_cover_only_approved_skills():
     manifest = Path(__file__).resolve().parents[1] / ".release-flow/private-sources.json"
     source, = json.loads(manifest.read_text(encoding="utf-8"))["sources"]
+    assert source["version"] == "1.3.2" and source["packageVersion"] == "1.3.3"
     expected = []
     for skill in ("grill-with-docs", "to-spec", "to-tickets", "improve-codebase-architecture"):
         root = f"skills/engineering/{skill}"
@@ -202,7 +203,12 @@ def test_private_projection_keeps_original_files_and_rejects_changed_inputs():
         "license": {"path": "LICENSE", "sha256": hashlib.sha256(raw["LICENSE"]).hexdigest()},
         "adaptations": [{"path": "skills/example/SKILL.md", "field": ["disable-model-invocation"], "before": True, "after": False},
                         {"path": "skills/example/agents/openai.yaml", "field": ["policy", "allow_implicit_invocation"], "before": False, "after": True}]}
+    config["packageVersion"] = "1.3.3"
     files, provenance = module["project_archive"](archive.getvalue(), config)
+    assert provenance["version"] == "1.3.2" and provenance["packageVersion"] == "1.3.3"
+    for invalid in ("1.3.2", "1.3.1", "1.3.3-dev"):
+        with __import__("pytest").raises(ValueError):
+            module["project_archive"](archive.getvalue(), dict(config, packageVersion=invalid))
     assert files["skills/example/scripts/tool.py"] == raw["skills/example/scripts/tool.py"]
     assert files["skills/example/SKILL.md"] == raw["skills/example/SKILL.md"].replace(b": true", b": false")
     assert files["skills/example/agents/openai.yaml"] == raw["skills/example/agents/openai.yaml"].replace(b": false", b": true")

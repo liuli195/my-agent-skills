@@ -1541,3 +1541,55 @@ def test_recovery_binds_whole_batch_before_record_probe(isolated_skill_command, 
         assert not live and data=={state:raw,cfg:original}
     else:
         assert "member changed" in report["error"]
+
+@pytest.mark.parametrize("case", ["different", "wrong-tag", "missing", "bad-proof", "downgrade"])
+def test_private_release_upgrade(isolated_skill_command, capsys, case):
+    _, env, data, writes, state, config, _ = isolated_skill_command
+    main = env["main"]
+    base = config.parents[1] / "plugin-sync/packages"
+    name = "example-private"
+    old = {f"p{i}": {"path":str(base / str(i)), "roots":{str(base / str(i)):[str(i)]},
+                      "version":"1.0.0", "source":"dev"} for i in range(9)}
+    def package(tag, version, count):
+        root = base / name / tag
+        approved = {"name":name, "version":"1.3.2", "adaptations":list(range(count))}
+        if count == 8:
+            approved["packageVersion"] = version
+        return dict(path=str(root), roots={str(root/"skills"):["one"]}, approved=approved,
+                    version=version, source="refs/tags/"+tag, release={"tagName":tag},
+                    snapshot={"packageName":name,"sourceCommit":tag,"sha256":tag},
+                    files={"skills/one/tool.py":tag}, modes={})
+    prior = package("v2.9.8", "1.3.2", 6)
+    old[name] = {k:v for k,v in prior.items() if k != "modes"}
+    new = package("v2.9.9", {"different":"1.3.2","downgrade":"1.3.1"}.get(case,"1.3.3"), 8)
+    owned = env["merge_skills"]({},old,set())["entries"]
+    saved = dict(status="verified",packages=old,entries=owned,privateId=[1,2])
+    data[state] = env["with_record"]({},config,saved)
+    data[config] = env["json_bytes"]({"entries":owned,"theme":"green"})
+    before = dict(data)
+    def read(bundle, evidence, approved, target):
+        if bundle == Path("old.tar"):
+            assert approved == prior["approved"] and evidence["expectedSha256"] == "v2.9.8"
+            return (dict(prior, files={}) if case == "bad-proof" else prior), {}
+        assert approved == new["approved"]
+        return new, {}
+    def source(cmd, ref):
+        item = prior if "v2.9.8" in ref else new
+        if cmd == "rev-parse":
+            return item["snapshot"]["sourceCommit"]
+        return json.dumps({"sources":[new["approved"] if case == "wrong-tag" else item["approved"]]})
+    env.update(read_private_bundle=read, source_git=source, verify_packages=lambda pkgs,*a:dict(pkgs),
+               read_json=lambda path:{"sources":[new["approved"]],"expectedSha256":{name:"v2.9.9"},
+                                      "release":new["release"]},
+               user_skills=lambda *a:set(),install_private=lambda *a:False)
+    args = ["skills","--client","antigravity","--state",str(state),"--select",name+"=release",
+            "--bundle","new.tar","--evidence","new.json"]
+    assert main([*args[:5],"--select",name+"=dev"]) == 1
+    capsys.readouterr()
+    if case != "missing":
+        args += ["--previous-bundle","old.tar"]
+    assert main(args+["--apply"]) == 1
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert {"different":"same version with different content", "wrong-tag":"approved private source mismatch",
+            "missing":"permission proof", "bad-proof":"proof mismatch", "downgrade":"downgrade"}[case] in error
+    assert not writes and data == before

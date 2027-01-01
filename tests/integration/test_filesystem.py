@@ -55,6 +55,105 @@ def run_snapshots(project, output, *arguments):
 
 
 class TestWorkspace:
+    def test_private_upgrade_real_archives(self, tmp_path, monkeypatch, capsys):
+        main = runpy.run_path(str(REPO_ROOT / "plugins/plugin-sync/skills/plugin-sync/scripts/plugin_sync.py"))["main"]
+        env = main.__globals__
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        env["MAIN_PROJECT"] = REPO_ROOT
+        approved, = json.loads((REPO_ROOT / ".release-flow/private-sources.json").read_bytes())["sources"]
+        name = approved["name"]
+        adapt = runpy.run_path(str(PACK.with_name("private_sources.py")))["adapt_boolean"]
+        original = {"LICENSE": b"test", "skills/resource.txt": b"usable"}
+        for path in approved["skills"]:
+            root = path[2:]
+            original[root+"/SKILL.md"] = (
+                f"---\nname: {Path(root).name}\ndisable-model-invocation: true\n---\nbody").encode()
+            original[root+"/agents/openai.yaml"] = b"policy:\n  allow_implicit_invocation: false\n"
+        approved["license"] = {"path":"LICENSE","sha256":env["hashes"](original)["LICENSE"]}
+        tags = {}
+        def bundle(tag, count, commit):
+            rules = approved["adaptations"][:count]
+            source = dict(approved, adaptations=rules)
+            if count == 6:
+                source.pop("packageVersion")
+            tags["refs/tags/"+tag] = commit, source
+            version = source.get("packageVersion", source["version"])
+            files = dict(original)
+            for rule in rules:
+                files[rule["path"]] = adapt(files[rule["path"]], rule)
+            files[".codex-plugin/plugin.json"] = json.dumps(dict(name=name, skills="./skills", version=version)).encode()
+            upstream = dict(source, originalFiles=env["hashes"](original))
+            identity = hashlib.sha256(json.dumps(upstream,sort_keys=True).encode()).hexdigest()
+            stem = name+"-"+identity[:20]
+            payload = io.BytesIO()
+            with zipfile.ZipFile(payload,"w") as archive:
+                for key, value in files.items():
+                    archive.writestr(key,value)
+            digest = hashlib.sha256(payload.getvalue()).hexdigest()
+            repo = "liuli195/my-agent-skills"
+            snap = dict(packageName=name,version=version,sha256=digest,inputVersion=identity,
+                        artifact=stem+".zip",pluginPath=stem,sizeBytes=len(payload.getvalue()),
+                        accountMode="RELEASE",sourceDirty=False,sourceCommit=commit,upstream=upstream,
+                        metadataSource={"repository":repo},releaseRef="refs/tags/"+tag)
+            items = {stem+"/"+k:v for k,v in files.items()}
+            items[stem+".zip"] = payload.getvalue()
+            items["snapshots.json"] = json.dumps({"version":1,"plugins":{name:snap}}).encode()
+            path = tmp_path/(tag+".tar")
+            with tarfile.open(path,"w") as archive:
+                for key,value in items.items():
+                    info = tarfile.TarInfo(key)
+                    info.size = len(value)
+                    archive.addfile(info,io.BytesIO(value))
+            release = dict(repository=repo,tagName=tag,tagCommit=commit,isDraft=False,isPrerelease=False,publishedAt="now")
+            return path, dict(release=release,expectedSha256=digest)
+
+        old, proof = bundle("v2.9.8",6,"a"*40)
+        new, evidence = bundle("v2.9.9",8,"b"*40)
+        base = tmp_path/".gemini/plugin-sync/packages"
+        prior, files = env["read_private_bundle"](old,proof,tags["refs/tags/v2.9.8"][1],base)
+        prior.pop("modes")
+        root = Path(prior["path"])
+        env["install_private"](root,files)
+        own = {str(i):dict(path=str(tmp_path/str(i)),roots={str(tmp_path/str(i)):[str(i)]},
+                           source="dev",version="1.0.0",commit="old") for i in range(9)}
+        packages = {**own,name:prior}
+        owned = env["merge_skills"]({},packages,set())["entries"]
+        state, config = tmp_path/"state.json", tmp_path/".gemini/config/skills.json"
+        config.parent.mkdir()
+        config.write_bytes(env["json_bytes"]({"entries":owned,"theme":"green"}))
+        state.write_bytes(env["with_record"]({},config,dict(status="verified",packages=packages,entries=owned)))
+        def source(cmd,ref):
+            commit, item = tags[ref.split("^")[0].split(":")[0]]
+            return commit if cmd=="rev-parse" else json.dumps({"sources":[item]})
+        digest = evidence["expectedSha256"]
+        evidence["expectedSha256"] = {name:digest}
+        env.update(source_git=source,development_packages=lambda names:own,
+                   read_json=lambda path:evidence if str(path)=="proof" else {"sources":[approved]})
+        args = ["skills","--client","antigravity","--state",str(state),"--select",name+"=release",
+                "--bundle",str(new),"--evidence","proof","--previous-bundle",str(old)]
+        before = state.read_bytes(), config.read_bytes()
+        assert main(args) == 0, capsys.readouterr().out
+        assert before == (state.read_bytes(),config.read_bytes())
+        verify = env["verify_packages"]
+        def fault(pkgs,*rest):
+            result = verify(pkgs,*rest)
+            if config.read_bytes()!=before[1] and pkgs[name]["version"]=="1.3.3":
+                raise ValueError("injected after switch")
+            return result
+        env["verify_packages"] = fault
+        assert main(args+["--apply"]) == 1
+        assert "old sources restored and verified" in capsys.readouterr().out
+        assert before == (state.read_bytes(),config.read_bytes()) and not (base/name/digest).exists()
+        assert (root/"skills/resource.txt").read_bytes() == b"usable"
+        env["verify_packages"] = verify
+        assert main(args+["--apply"]) == 0, capsys.readouterr().out
+        active = env["client_record"](json.loads(state.read_bytes()),config)["packages"]
+        assert active.pop(name)["version"] == "1.3.3" and active == own
+        assert json.loads(config.read_bytes())["theme"]=="green"
+        assert (base/name/digest/"skills/resource.txt").read_bytes() == b"usable"
+        with patch.dict(env,replace_bytes=lambda *a,**kw:pytest.fail("unexpected write")):
+            assert main(args[:-2]+["--apply"]) == 0, capsys.readouterr().out
+
     def test_apply_personal_roles_across_projects(self, tmp_path):
         bundle = tmp_path / "bundle"
         packed = run_snapshots(REPO_ROOT, bundle)

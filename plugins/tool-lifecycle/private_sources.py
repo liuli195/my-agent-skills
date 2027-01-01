@@ -92,6 +92,14 @@ def project_archive(raw, config):
         if key in changed or rule['path'] not in projected: raise ValueError('invalid or duplicate adaptation')
         changed.add(key); projected[rule['path']] = adapt_boolean(projected[rule['path']], rule)
     provenance = {key:config[key] for key in ('repository','commit','version','archiveSha256','license')}
+    if 'packageVersion' in config:
+        def stable(value):
+            if not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:[.](?:0|[1-9][0-9]*)){2}', value):
+                raise ValueError('invalid stable package version')
+            return tuple(map(int, value.split('.')))
+        if stable(config['packageVersion']) <= stable(config['version']):
+            raise ValueError('adapted package must advance beyond upstream')
+        provenance['packageVersion'] = config['packageVersion']
     provenance['metadata'] = {key: upstream[key] for key in ('author','description')}
     provenance.update(originalFiles={k:digest(v) for k,v in original.items()}, adaptations=config['adaptations'])
     return projected, provenance
@@ -131,7 +139,7 @@ def main(argv=None):
             with urllib.request.urlopen(expected, timeout=30) as response: raw = response.read(LIMIT+1)
         files, upstream = project_archive(raw,item)
         metadata = upstream['metadata']; author = metadata['author']; description = metadata['description']
-        cloud = {'name':name,'version':item['version'],'author':author,'description':description,'skills':'./skills',
+        cloud = {'name':name,'version':item.get('packageVersion', item['version']),'author':author,'description':description,'skills':'./skills',
                  'interface':{'displayName':name,'shortDescription':' '.join(description.splitlines()),
                               'longDescription':description,'developerName':author['name'],
                               'category':item['category'],'capabilities':[]}}
@@ -146,7 +154,7 @@ def main(argv=None):
                 destination=directory/relative; destination.parent.mkdir(parents=True,exist_ok=True); destination.write_bytes(data)
                 archive.writestr(relative,data)
         manifest['plugins'][name] = {**{k:source[k] for k in ('sourceCommit','sourceDirty','accountMode','releaseRef')},
-            'packageName':name,'version':item['version'],'inputVersion':identity,'artifact':filename,'sha256':digest(artifact.read_bytes()),
+            'packageName':name,'version':item.get('packageVersion', item['version']),'inputVersion':identity,'artifact':filename,'sha256':digest(artifact.read_bytes()),
             'sizeBytes':artifact.stat().st_size,'pluginPath':str(directory),'metadataSource':{'repository':source['metadataSource']['repository']},'upstream':upstream}
     temporary=path.with_suffix('.private.tmp');temporary.write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n',encoding='utf-8');temporary.replace(path)
     print(json.dumps({'status':'packaged','manifest':str(path),'runtimeVerification':'pending'}))
