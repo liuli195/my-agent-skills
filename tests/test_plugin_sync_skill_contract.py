@@ -528,3 +528,246 @@ def test_verified_recheck_stops_if_both_inputs_disappear(isolated_skill_command,
     assert code == 1 and report["status"] == "blocked"
     assert str(state) in report["error"] or str(config) in report["error"]
     assert not data and not writes
+
+
+def test_select_mixed_sources_and_keep_user_positions():
+    api = skill_api()
+    names = {"x", "y", "plugin-sync"}
+    parse = api["switch_selection"]
+    assert list(parse(["plugin-sync=dev", "y=release", "x=dev"], names)) == ["y", "x", "plugin-sync"]
+    for bad in (["x=dev", "x=release"], ["x=dev", "x=dev"], ["private=dev"], ["other=release"]):
+        with pytest.raises(ValueError):
+            parse(bad, names)
+    old = {"x": {"roots": {"old": ["a"]}}, "y": {"roots": {"same": ["b"]}}}
+    new = {**old, "x": {"roots": {"new": ["a"], "extra": ["c"]}}}
+    owned = [{"path": "old"}, {"path": "same"}]
+    user = {"path": "user", "options": [1]}
+    cfg = {"keep": True, "entries": [owned[0], user, owned[1]]}
+    updated = api["switch_entries"](cfg, owned, old, new, set())
+    assert updated == {"keep": True, "entries": [{"path": "new"}, {"path": "extra"}, user, owned[1]]}
+    for altered in ([user], [dict(owned[0], custom=True), owned[1]], owned + owned):
+        with pytest.raises(ValueError):
+            api["switch_entries"]({"entries": altered}, owned, old, new, set())
+    with pytest.raises(ValueError, match="duplicate"):
+        api["switch_entries"](cfg, owned, old, new, {"c"})
+
+
+def test_release_content_and_drift_are_checked_even_at_same_version():
+    api = skill_api()
+    old = {"source": "refs/tags/v1", "version": "1.0.0", "files": {"resource": "old"},
+           "path": str(Path.cwd() / "old"), "modes": {}}
+    new = dict(old, path="new", files={"resource": "other"})
+    with pytest.raises(ValueError, match="same version"):
+        api["release_update"](old, new)
+    assert api["release_update"](old, dict(new, version="1.0.1"))["path"] == "new"
+    assert api["release_update"](old, dict(old, path="repacked")) == old
+
+
+def test_release_archive_checks_decompressed_bytes_and_execution_bits():
+    import io, zipfile, hashlib
+    api = skill_api()
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        info = zipfile.ZipInfo("bin/run")
+        info.create_system = 3
+        info.external_attr = 0o100755 << 16
+        archive.writestr(info, b"run")
+    key = "sample-" + "1"*20
+    payload = out.getvalue()
+    snap = {"packageName": "sample", "artifact": key+".zip", "inputVersion":"1"*64, "pluginPath":"/ci/"+key,
+            "sizeBytes":len(payload), "sha256":hashlib.sha256(payload).hexdigest()}
+    items = {key+".zip": (payload, 0), key+"/bin/run": (b"run", 0o755)}
+    assert api["archive_files"](items, snap, float("inf")) == ({"bin/run": b"run"}, {"bin/run": 0o111})
+    for bad in [(b"bad", 0o755), (b"run", 0o644)]:
+        with pytest.raises(ValueError):
+            api["archive_files"]({**items, key+"/bin/run": bad}, snap, float("inf"))
+
+
+@pytest.mark.parametrize("fault", ["ok", "record", "new", "lost", "concurrent", "interrupt"])
+def test_switch_transaction_checks_restored_packages_and_protects_edits(monkeypatch, fault):
+    api = skill_api()
+    switch = api["switch_transaction"]
+    state, config = Path("record"), Path("config")
+    old, target = b'{"user":1}', b'{"user":1,"entries":[]}'
+    raw = b'{"existing":true}'
+    data = {state:raw, config:old}
+    checked = []
+    def replace(path, original, value, before_publish=None):
+        assert data[path] == original
+        if path == state and fault == "record" and value == b'{"final":true}':
+            raise OSError("record write failed")
+        if before_publish:
+            before_publish([1, 2])
+        data[path] = value
+        if path == config and value == target and fault == "interrupt":
+            raise KeyboardInterrupt()
+    def check_old():
+        checked.append("old")
+        if fault == "lost" and len(checked) > 1:
+            raise ValueError("old SKILL.md missing")
+    def check_new():
+        checked.append("new")
+        if fault == "concurrent":
+            data[config] = b'{"user":2}'
+        if fault in ("new", "lost", "concurrent"):
+            raise ValueError("new resource missing")
+    for key, val in {"replace_bytes": replace, "read_optional": data.get, "file_identity": lambda path:[1,2]}.items():
+        monkeypatch.setitem(switch.__globals__, key, val)
+    def run():
+        switch(state, config, raw, old, b'{"final":true}', target, check_old, check_new)
+    if fault == "ok":
+        run()
+        assert data == {state:b'{"final":true}', config:target}
+        assert checked == ["old", "new"]
+    elif fault == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        journal = api["client_record"](json.loads(data[state]), config)
+        api["rollback_switch"](state, config, data[state], journal, check_old)
+        assert data == {state:raw, config:old}
+    else:
+        with pytest.raises(ValueError, match="not restored" if fault in ("lost","concurrent") else "restored and verified"):
+            run()
+        if fault == "concurrent":
+            assert data[config] == b'{"user":2}'
+        else:
+            assert data[config] == old and checked[-1] == "old"
+            if fault != "lost":
+                assert data[state] == raw
+
+
+@pytest.mark.parametrize("issue", ["missing", "changed", "proof", "approved"])
+def test_switch_development_drift_requires_selected_refresh(monkeypatch, issue):
+    api = skill_api()
+    package = {"path":"root", "files":{"SKILL.md":"old"}, "commit":"before",
+               "source":"x@" + api["DEV_MARKET"], "version":"1.0.0", "roots":{"root":["x"]}}
+    live = dict(package, files={} if issue=="missing" else {"SKILL.md":"new"})
+    monkeypatch.setitem(api["verify_packages"].__globals__, "development_packages", lambda selected: {"x":live})
+    if issue=="approved":
+        assert api["verify_packages"]({"x": package}, Path.cwd(), {"x"})["x"] == live
+    else:
+        with pytest.raises(ValueError, match="SKILL.md"):
+            api["verify_packages"]({"x": package}, Path.cwd(), {"y"} if issue=="proof" else set())
+
+
+def test_real_old_resources_required_even_if_path_exists(monkeypatch):
+    api = skill_api()
+    root = Path.cwd() / "fake"
+    pkg = {"path":str(root / "a" / ("a"*64)), "version":"1.0.0", "files":{"assets/template":"old"},
+           "source":"refs/tags/v1", "snapshot":{"sha256":"a"*64}}
+    monkeypatch.setitem(api["verify_packages"].__globals__, "package_files", lambda path:{})
+    with pytest.raises(ValueError, match="template"):
+        api["verify_packages"]({"a":pkg}, root)
+
+
+def test_mixed_command_preserves_unselected_and_rejects_lost_ownership(monkeypatch, capsys):
+    main = skill_api()["main"]
+    env = main.__globals__
+    project = PLUGIN_SYNC_ROOT.parents[3]
+    home = project / "test-profile"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    state = home / "record.json"
+    config = home / ".gemini/config/skills.json"
+    old = {f"p{i}": {"path": str(project / f"p{i}"), "source": f"p{i}@dev", "version":"1.0.0",
+                       "roots":{str(project / f"p{i}/skills"):[f"a{i}"]}} for i in range(9)}
+    old["private"] = dict(old["p1"], approved={}, roots={str(project / "private"):["private"]})
+    owned = env["merge_skills"]({}, old, set())["entries"]
+    saved = {"status":"verified", "packages":old, "entries":owned, "original":None}
+    data = {state:env["with_record"]({},config,saved), config:env["json_bytes"]({"entries":owned})}
+    def replace(path, original, new, before_publish=None):
+        assert data[path] == original
+        if before_publish:
+            before_publish([2,3])
+        data[path] = new
+    new = dict(old["p1"], path=str(home/"release"), source="refs/tags/v1", roots={str(home/"release/skills"):["a1"]},
+               snapshot={}, modes={}, files={})
+    for key, value in {"read_optional":data.get, "replace_bytes":replace, "MAIN_PROJECT":project,
+                       "development_packages":lambda *args:dict(old), "read_json":lambda _: {},
+                       "verify_packages":lambda pkg,*a:dict(pkg), "user_skills":lambda *_:set(),
+                       "release_candidates":lambda *a:{"p1":(new,{})},
+                       "install_private":lambda *a:False}.items():
+        monkeypatch.setitem(env,key,value)
+    args = ["skills","--client","antigravity","--state",str(state),"--select","p1=release",
+            "--bundle","approved.tar","--evidence","approved.json"]
+    before = dict(data)
+    assert main(args) == 0 and json.loads(capsys.readouterr().out)["status"] == "planned"
+    assert data == before
+    assert main(args + ["--apply"]) == 0
+    recorded = env["client_record"](json.loads(data[state]), config)
+    assert recorded["packages"] == {**old, "p1":new}
+    assert json.loads(data[config])["entries"][2:] == owned[2:]
+    data[config] = b'{"entries":[]}'
+    before = dict(data)
+    assert main(args + ["--apply"]) == 1
+    assert data == before
+
+
+@pytest.mark.parametrize("condition", ["user", "active", "unapproved", "changed", "other-client", "ok"])
+def test_cleanup_only_unused_retired_release(monkeypatch, condition):
+    api = skill_api()
+    cleanup = api["cleanup_release"]
+    from types import SimpleNamespace
+    import hashlib
+    base = Path.cwd() / "unused-test"
+    root = base / "x" / ("a"*64)
+    state, config = Path("record"), Path("config")
+    files = {"resource": b"approved"}
+    pkg = {"path":str(root), "source":"refs/tags/v1", "files":api["hashes"](files),
+           "snapshot":{"sha256":"a"*64,"packageName":"x"}}
+    saved = {"status":"verified","packages":{"x":pkg} if condition=="active" else {},
+             "retired":{str(root):pkg}}
+    old = {"skills":{"other":{"elsewhere":{"packages":{"x":pkg}}}}} if condition=="other-client" else {}
+    raw = api["with_record"](old, config, saved)
+    cfg = api["json_bytes"]({"entries":[{"path":str(root/"skills")}] if condition=="user" else []})
+    args = SimpleNamespace(cleanup=str(root), unused_proof="proof", apply=True, select=None,
+                           bundle=None, refresh=False, evidence=None)
+    proof = {"path":str(root), "sha256":"a"*64, "unused":True, "approved":condition!="unapproved",
+             "configSha256":hashlib.sha256(cfg).hexdigest()}
+    data = {state:raw, config:cfg}
+    removed = []
+    def verify(*args):
+        if condition=="changed":
+            raise ValueError("changed")
+    for k,v in {"read_optional":data.get,"read_json":lambda _:proof,"verify_packages":verify,
+                "package_files":lambda _:files,"remove_known_files":lambda p,_:removed.append(p),
+                "replace_bytes":lambda p,old,new:data.update({p:new})}.items():
+        monkeypatch.setitem(cleanup.__globals__,k,v)
+    if condition=="ok":
+        assert cleanup(args,base,state,config,raw,cfg,saved)==0
+        assert removed==[root]
+    else:
+        with pytest.raises(ValueError):
+            cleanup(args,base,state,config,raw,cfg,saved)
+        assert not removed
+
+
+def test_failed_fresh_check_preserves_recovery_record_if_old_resource_lost(monkeypatch):
+    api = skill_api()
+    switch = api["switch_transaction"]
+    state, config = Path("state"), Path("config")
+    data = {state:b"{}",config:b"{}"}
+    def replace(path, original, new, before_publish=None):
+        assert data[path] == original
+        if before_publish:
+            before_publish([1,2])
+        data[path] = new
+    def failed():
+        raise ValueError("lost old resource")
+    for key, value in {"read_optional":data.get, "replace_bytes":replace, "file_identity":lambda p:[1,2]}.items():
+        monkeypatch.setitem(switch.__globals__,key,value)
+    with pytest.raises(ValueError, match="not restored"):
+        switch(state, config, b"{}", b"{}", b'{"new":true}', b'{"config":true}',
+               lambda:None, lambda:None, after_commit=failed, check_restored=failed)
+    assert api["client_record"](json.loads(data[state]), config)["status"] == "switching"
+
+
+def test_interrupted_switch_does_not_replace_another_writers_identical_config(monkeypatch):
+    fn = skill_api()["rollback_switch"]
+    state, config = Path("record"), Path("config")
+    data = {state:b"{}",config:b'{"target":true}'}
+    journal = {"target":data[config].decode(),"priorState":"{}","original":"{}","publishedId":[1,2]}
+    for key, value in {"read_optional":data.get, "replace_bytes":lambda *args:pytest.fail("unexpected write"),
+                       "file_identity":lambda p:[2,3]}.items():
+        monkeypatch.setitem(fn.__globals__,key,value)
+    with pytest.raises(ValueError, match="cannot prove ownership"):
+        fn(state,config,data[state],journal,lambda:None)

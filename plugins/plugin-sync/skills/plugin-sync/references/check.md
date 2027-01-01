@@ -105,7 +105,7 @@ Do not fetch（拉取远端引用） unless the user authorizes a local Git（�
 python -B <技能目录>/scripts/plugin_sync.py skills --client antigravity --state <原同步记录绝对路径> --bundle <dot-release-packages.tar绝对路径> --evidence <批准证据绝对路径>
 ```
 
-- 默认只读。首次固定九个自有开发包与获批的 Matt（第三方作者）正式适配整包。可重复传 `--select <插件名>=dev`（开发版）和 `--select mattpocock-skills-private=release`（正式版），显式选择时须给齐上述整批。暂不切换或更新。开发流程只登记，不调用。
+- 默认只读。首次固定九个自有开发包与获批的 Matt（第三方作者）正式适配整包。可重复传 `--select <插件名>=dev`（开发版）和 `--select mattpocock-skills-private=release`（正式版），首次显式选择时须给齐上述整批。后续选源、更新与中断恢复见同目录的 `switch-source.md`（来源切换）。开发流程只登记，不调用。
 - 开发来源按 `D:\My Project\my-agent-skills` 主仓开发市场清单、发布登记和实际内容核对。七项使用完整源码包，两项命令工具核对主仓生成的完整开发包及证明。主仓须可访问且相关输入干净，不猜当前工作目录，不自动构建或下载。
 - 证据中 `release`（正式发布信息）沿用账号交付的仓库、标签、提交、发布时间和非草稿非预发布字段。另给 `expectedSha256`（独立核准的私包压缩文件完整摘要）。须有本地正式标签，核对标签私有来源清单与当前批准内容一致。禁止仅凭待验归档自行批准。先核实全部来源和用户目录冲突，展示逐包目录、版本和技能差异。
 - 只读检查成功时退出码为 0，返回 `planned`（待应用，列出拟增目录）或 `checked`（已登记且检查通过）。核对私包长期目录 `~/.gemini/plugin-sync/packages/<插件名>/<压缩包完整摘要>` 和 `~/.gemini/config/skills.json`（全局技能配置）中各技能根。遇到缺件、同名、用户接管或无法证明写入归属时，按报告中的路径和差异停查，不删锁、不手改记录。
