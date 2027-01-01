@@ -1482,3 +1482,62 @@ def test_interrupted_recovery_checks_record_before_configuration(isolated_skill_
     env["replace_bytes"]=replace
     assert env["main"](args+["--apply"])==0
     assert data=={state:raw,cfg:original}
+
+
+@pytest.mark.parametrize("fault", ["file", "directory", "busy"])
+def test_recovery_binds_whole_batch_before_record_probe(isolated_skill_command, monkeypatch, capsys, fault):
+    _, env, data, writes, state, cfg, _ = isolated_skill_command
+    base = cfg.parents[1] / "plugin-sync/packages"
+    # The first package installed is the last one removed.
+    roots = [base/name/("a"*64) for name in ("one","two")]
+    files = {"nested/asset":b"keep"}
+    prior = {"status":"verified","packages":{},"entries":[]}
+    raw = env["with_record"]({"operations":{"receipt":"saved"}},cfg,prior)
+    original = b'{"entries":[],"user":true}'
+    target = b'{"entries":[{"path":"target"}],"user":true}'
+    data.update({state:raw,cfg:original})
+    ids = {cfg:[1,2]}
+    live = set()
+    deleted = []
+    def install(root, contents, modes, track):
+        for path in (root,root/"nested",root/"nested/asset"):
+            ids[path] = [1,len(ids)+2]
+        track(root,contents,ids[root])
+        live.add(root)
+    def stop():
+        raise KeyboardInterrupt()
+    env.update(install_private=install, verify_packages=lambda *a:None,
+               package_files=lambda p:files, file_identity=ids.__getitem__)
+    monkeypatch.setattr(Path,"exists",lambda p:p in live)
+    monkeypatch.setattr(Path,"read_bytes",lambda p:b"keep")
+    monkeypatch.setattr(Path,"unlink",lambda p:deleted.append(p))
+    def rmdir(path):
+        deleted.append(path)
+        live.discard(path)
+    monkeypatch.setattr(Path,"rmdir",rmdir)
+    with pytest.raises(KeyboardInterrupt):
+        env["switch_transaction"](state,cfg,raw,original,raw,target,lambda:None,lambda:None,
+                                  before_commit=stop,base=base,installs=[(p,files,{}) for p in roots])
+    before = dict(data)
+    writes.clear()
+    replace = env["replace_bytes"]
+    def probe(path,old,new,**kwargs):
+        if path==state and old==new:
+            if fault=="busy":
+                raise OSError("record busy")
+            member = roots[0]/("nested/asset" if fault=="file" else "nested")
+            ids[member] = [2,100]
+        replace(path,old,new,**kwargs)
+    env["replace_bytes"] = probe
+    args = ["skills","--client","antigravity","--state",str(state),"--apply"]
+    code = env["main"](args)
+    report = json.loads(capsys.readouterr().out)
+    assert not deleted and data==before and live==set(roots) and cfg not in writes
+    assert code==1 and report["status"]=="blocked"
+    if fault=="busy":
+        assert "record busy" in report["error"]
+        env["replace_bytes"] = replace
+        assert env["main"](args)==0
+        assert not live and data=={state:raw,cfg:original}
+    else:
+        assert "member changed" in report["error"]

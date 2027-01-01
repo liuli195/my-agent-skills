@@ -1156,13 +1156,7 @@ def rollback_switch(state, config, active, journal, check_old, *, base=None, res
         current = read_optional(config)
         if current != original and (current != target or file_identity(config) != journal["publishedId"]):
             raise ValueError(f"cannot prove ownership: {config}")
-        if restarting:
-            confirm_record_writable(state, active)
-        if current != original:
-            replace_bytes(config, target, original, expected_id=journal["publishedId"])
-        if read_optional(config) != original:
-            raise ValueError(f"configuration recovery failed: {config}")
-        check_old()
+        batch = []
         for item in reversed(journal.get("created", [])):
             root = check_path(Path(item["path"]))
             if (root.parent.parent != base or not re.fullmatch("[a-f0-9]{64}", root.name)
@@ -1173,8 +1167,30 @@ def rollback_switch(state, config, active, journal, check_old, *, base=None, res
             assert_unused(root, json_object(raw), config, original)
             identities = cleanup_identities(root, item["files"], item["identity"])
             files = package_files(root)
-            if (hashes(files) != item["files"] or file_identity(root) != item["identity"]
-                    or read_optional(state) != active or read_optional(config) != original):
+            if hashes(files) != item["files"] or file_identity(root) != item["identity"]:
+                raise ValueError(f"changed recovery inputs; retained {root}")
+            check_cleanup_members(identities)
+            batch.append((root, files, identities))
+
+        def check_batch(expected_config):
+            for root, files, identities in batch:
+                if package_files(root) != files:
+                    raise ValueError(f"changed recovery inputs; retained {root}")
+                check_cleanup_members(identities)
+            if read_optional(state) != active or read_optional(config) != expected_config:
+                raise ValueError(f"changed recovery inputs: {state} or {config}")
+
+        if restarting:
+            confirm_record_writable(state, active)
+        check_batch(current)
+        if current != original:
+            replace_bytes(config, target, original, expected_id=journal["publishedId"])
+        if read_optional(config) != original:
+            raise ValueError(f"configuration recovery failed: {config}")
+        check_old()
+        check_batch(original)
+        for root, files, identities in batch:
+            if read_optional(state) != active or read_optional(config) != original:
                 raise ValueError(f"changed recovery inputs; retained {root}")
             remove_known_files(root, files, identities)
             if root.exists():
