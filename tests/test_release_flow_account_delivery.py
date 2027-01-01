@@ -155,12 +155,14 @@ def test_release_workflow_uploads_complete_packages_after_publication_without_ac
     baseline = steps[names.index("Pin previous formal private packages")]
     assert names.index(baseline["name"]) < names.index(publish["name"])
     assert baseline["if"] == publish["if"]
-    for required in ("releases/latest", "refs/heads/marketplace", "status=success",
-                     "dot-release-packages", "sha256sum --check", "set -euo pipefail"):
-        assert required in baseline["run"]
+    assert names.index(baseline["name"]) < names.index("Publish verified MySpec npm package")
+    assert '--check-tag "$RELEASE_TAG"' in baseline["run"] and "set -euo pipefail" in baseline["run"]
+    assert "PRIVATE_PROOF=$proof" in baseline["run"]
+    for step in [steps[names.index("Validate release plan")],baseline,build]:
+        assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
     script = build["run"]
-    assert '--previous-tag "$PREVIOUS_TAG" --previous-bundle "$RUNNER_TEMP/previous.tar"' in script
-    assert script.index("private_sources.py") < script.index("--previous-bundle") < script.index("tar -cf")
+    assert '--expected-check "$PRIVATE_PROOF"' in script
+    assert script.index("private_sources.py") < script.index("--expected-check") < script.index("tar -cf")
     assert 'git -C source fetch --no-tags origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"' in script
     assert 'git -C source checkout --detach "refs/tags/$RELEASE_TAG"' in script
     assert 'python source/plugins/tool-lifecycle/pack.py snapshots "$RUNNER_TEMP/dot-release-packages"' in script
@@ -241,4 +243,4 @@ def test_private_package_compares_previous_formal_bytes_and_permissions():
         with pytest.raises(ValueError):
             check(old, version, candidate, modes)
     with pytest.raises(SystemExit):
-        module["main"](["--project", "test", "--output", "out"])
+        module["main"](["--project", "test"])

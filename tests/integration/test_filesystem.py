@@ -71,8 +71,7 @@ class TestWorkspace:
             git(project, "add", ".").check_returncode()
             git(project, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                 "commit", "--allow-empty", "-qm", tag).check_returncode()
-            git(project, "tag", tag).check_returncode()
-            return env["source_git"]("rev-parse", "refs/tags/"+tag)
+            return env["source_git"]("rev-parse", "HEAD")
         approved, = json.loads((REPO_ROOT / ".release-flow/private-sources.json").read_bytes())["sources"]
         name = approved["name"]
         adapt = runpy.run_path(str(PACK.with_name("private_sources.py")))["adapt_boolean"]
@@ -95,6 +94,7 @@ class TestWorkspace:
 
         def legacy_bundle(tag, source):
             commit = commit_source(source, tag)
+            git(project, "tag", tag).check_returncode()
             rules = source["adaptations"]
             version = source.get("packageVersion", source["version"])
             files = dict(original)
@@ -128,12 +128,62 @@ class TestWorkspace:
 
         old, proof = legacy_bundle("v2.9.8",legacy)
         private = runpy.run_path(str(PACK.with_name("private_sources.py")))
+        # Local tags and channel are real. Only hosted API responses and upstream
+        # download are substituted. The old CLI must recover without extra flags.
+        git(project, "remote", "set-url", "origin", str(project)).check_returncode()
+        real_run = subprocess.run
         def package(source,tag,previous,baseline):
             commit = commit_source(source,tag)
-            out = tmp_path/tag
-            run_snapshots(project,out,"--account-mode","RELEASE","--release-ref",tag).check_returncode()
-            private["main"](["--project",str(project),"--output",str(out),"--archive-directory",str(tmp_path),
-                             "--previous-tag",previous,"--previous-bundle",str(baseline)])
+            git(project, "update-ref", "refs/heads/marketplace", "refs/tags/"+previous).check_returncode()
+            payload = io.BytesIO()
+            with zipfile.ZipFile(payload,"w") as archive:
+                archive.write(baseline,"dot-release-packages.tar")
+            checksum = "sha256:"+hashlib.sha256(payload.getvalue()).hexdigest()
+            artifact = dict(name="dot-release-packages",expired=False,id=1,digest=checksum)
+            releases = [dict(tag_name=previous,published_at="2026-01-01T00:00:00Z",draft=False,prerelease=False)]
+            def hosted(command,**kwargs):
+                if command[0] != "gh":
+                    return real_run(command,**kwargs)
+                assert command[1]=="api"
+                endpoint = command[2].split("my-agent-skills/")[1]
+                if endpoint.startswith("actions/workflows/"):
+                    assert "status=success" in endpoint and "created=%3C%3D2026-01-01" in endpoint
+                    response = {"workflow_runs":[{"id":2}]}
+                elif endpoint == "actions/artifacts/1/zip":
+                    return subprocess.CompletedProcess(command,0,stdout=payload.getvalue())
+                else:
+                    response = {"releases?per_page=100":releases,"releases/latest":releases[0],
+                                "actions/runs/2/artifacts":{"artifacts":[artifact]}}[endpoint]
+                return subprocess.CompletedProcess(command,0,stdout=json.dumps(response).encode())
+
+            def check():
+                with contextlib.redirect_stdout(io.StringIO()) as capture:
+                    private["main"](["--project",str(project),"--check-tag",tag])
+                return capture.getvalue().strip()
+
+            with patch.object(subprocess,"run",hosted), patch("urllib.request.urlopen",side_effect=lambda *a,**kw:raw.open("rb")):
+                artifact.pop("digest")
+                with pytest.raises(ValueError,match="missing previous artifact digest"):
+                    check()
+                artifact["digest"] = "sha256:"+"0"*64
+                with pytest.raises(ValueError,match="digest mismatch"):
+                    check()
+                artifact["digest"] = checksum
+                pin = check()
+                git(project,"tag",tag).check_returncode()
+                git(project,"update-ref","refs/heads/marketplace",commit).check_returncode()
+                assert check() == pin  # Tag pushed, release not created.
+                releases.insert(0,dict(releases[0],tag_name=tag,published_at="2026-01-02T00:00:00Z"))
+                assert check() == pin  # Release completed, upload failed.
+                out = tmp_path/tag
+                with patch.dict(os.environ,GITHUB_ACTIONS="true",GITHUB_REPOSITORY="liuli195/my-agent-skills"):
+                    result = run_snapshots(project,out,"--account-mode","RELEASE","--release-ref",tag)
+                assert result.returncode == 0, result.stdout + result.stderr
+                command = ["--project",str(project),"--output",str(out)]
+                with pytest.raises(ValueError,match="evidence changed"):
+                    private["main"]([*command,"--expected-check","0"*64])
+                assert not list(out.glob(name+"-*"))
+                private["main"](command if tag=="v2.9.9" else [*command,"--expected-check",pin])
             path = tmp_path/(tag+".tar")
             with tarfile.open(path,"w") as archive:
                 archive.add(out,arcname=".")
@@ -145,7 +195,9 @@ class TestWorkspace:
             package(legacy,"v2.9.10","v2.9.9",new)
         with pytest.raises(ValueError,match="requires a higher version"):
             package(dict(approved,adaptations=legacy["adaptations"]),"v2.9.11","v2.9.9",new)
+        assert not git(project,"tag","--list","v2.9.1[01]").stdout
         package(approved,"v2.9.12","v2.9.9",new)
+        git(project, "remote", "set-url", "origin", "https://github.com/liuli195/my-agent-skills.git").check_returncode()
         base = tmp_path/".gemini/plugin-sync/packages"
         prior, files = env["read_private_bundle"](old,proof,legacy,base)
         prior.pop("modes")

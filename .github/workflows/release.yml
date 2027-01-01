@@ -52,6 +52,8 @@ jobs:
           npm ci --prefix source
 
       - name: Validate release plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: >
           python source/plugins/release-flow/skills/release-flow/scripts/release_flow.py
           preflight
@@ -136,20 +138,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          repo="repos/$GITHUB_REPOSITORY"
-          previous="$(gh api "$repo/releases/latest" --jq .tag_name)"
-          [[ "$previous" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ && "$previous" != "$RELEASE_TAG" ]]
-          git -C source fetch --no-tags origin "refs/tags/$previous:refs/tags/$previous"
-          [[ "$(git -C source rev-parse "refs/tags/$previous^{commit}")" == "$(git -C source ls-remote origin refs/heads/marketplace | cut -f1)" ]]
-          echo "PREVIOUS_TAG=$previous" >> "$GITHUB_ENV"
-          run_id="$(gh api "$repo/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=1" --jq '.workflow_runs[0].id')"
-          artifact="$(gh api "$repo/actions/runs/$run_id/artifacts" --jq '.artifacts[] | select(.name=="dot-release-packages" and .expired==false) | [.id,.digest] | @tsv')"
-          [[ "$artifact" != *$'\n'* ]]
-          read -r id checksum <<< "$artifact"
-          [[ "$id" =~ ^[0-9]+$ && "$checksum" =~ ^sha256:[a-f0-9]{64}$ ]]
-          gh api "$repo/actions/artifacts/$id/zip" > "$RUNNER_TEMP/previous.zip"
-          echo "${checksum#sha256:}  $RUNNER_TEMP/previous.zip" | sha256sum --check
-          unzip -p "$RUNNER_TEMP/previous.zip" dot-release-packages.tar > "$RUNNER_TEMP/previous.tar"
+          proof="$(python source/plugins/tool-lifecycle/private_sources.py --project source --check-tag "$RELEASE_TAG")"
+          [[ "$proof" =~ ^[0-9a-f]{64}$ ]]
+          echo "PRIVATE_PROOF=$proof" >> "$GITHUB_ENV"
 
       - name: Publish verified MySpec npm package
         if: env.FIRST_PUBLISH_REQUIRED != 'true'
@@ -193,6 +184,8 @@ jobs:
           --authorize-ci-publish
 
       - name: Build complete dot release packages
+        env:
+          GH_TOKEN: ${{ github.token }}
         if: env.FIRST_PUBLISH_REQUIRED != 'true'
         shell: bash
         run: |
@@ -202,7 +195,7 @@ jobs:
           python source/plugins/tool-lifecycle/pack.py snapshots "$RUNNER_TEMP/dot-release-packages" \
             --project source --account-mode RELEASE --release-ref "$RELEASE_TAG"
           python source/plugins/tool-lifecycle/private_sources.py --project source --output "$RUNNER_TEMP/dot-release-packages" \
-            --previous-tag "$PREVIOUS_TAG" --previous-bundle "$RUNNER_TEMP/previous.tar"
+            --expected-check "$PRIVATE_PROOF"
           tar -cf "$RUNNER_TEMP/dot-release-packages.tar" -C "$RUNNER_TEMP/dot-release-packages" .
 
       - name: Upload complete dot release packages

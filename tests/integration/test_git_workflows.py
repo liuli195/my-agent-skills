@@ -276,7 +276,11 @@ class TestReleaseFlow:
         assert "preflight_passed" in preflight.stdout
         for branch in ("main", "marketplace"):
             assert _git(project, "rev-parse", f"origin/{branch}") == current
-        bin_dir, calls_path = _pr_write_fake_gh_sequence(tmp_path / "publish-bin", [{}, {}])
+        bin_dir, calls_path = _pr_write_fake_gh_sequence(tmp_path / "publish-bin", [
+            {}, {"exit_code":1,"stderr":"interrupted after pushing tag"},
+            {"exit_code":1,"stderr":"release not found"}, {"stdout":"https://example.invalid/tag"},
+            {"stdout":"https://example.invalid/tag"},
+        ])
         published = invoke("publish", "--tag", "v9.9.1", "--version", "9.9.1", "--bump-plugins", "pr-flow",
                            "--authorize-publish", env=environment | {
                                "PATH": str(bin_dir) + os.pathsep + environment.get("PATH", "")})
@@ -286,11 +290,22 @@ class TestReleaseFlow:
             "-f", "tag=v9.9.1", "-f", "version=9.9.1", "-f", "bumpPlugins=pr-flow"]]
         assert not (project / ".release-flow/releases").exists()
 
-        published_ci = invoke("ci-publish", "--tag", "v9.9.1", "--version", "9.9.1", "--bump-plugins", "",
-                              "--authorize-ci-publish", env=environment | {
-                                  "PATH": str(bin_dir) + os.pathsep + environment.get("PATH", "")})
-        assert published_ci.returncode == 0, published_ci.stdout + published_ci.stderr
-        assert "status: ci_published" in published_ci.stdout
+        def publish_ci():
+            return invoke("ci-publish", "--tag", "v9.9.1", "--version", "9.9.1", "--bump-plugins", "",
+                          "--authorize-ci-publish", env=environment | {
+                              "PATH": str(bin_dir) + os.pathsep + environment.get("PATH", "")})
+        interrupted = publish_ci()
+        assert interrupted.returncode != 0
+        refs = _git(project, "ls-remote", "origin", "refs/heads/marketplace", "refs/tags/v9.9.1")
+        assert len(refs.splitlines()) == 2
+        for _ in range(2):
+            published_ci = publish_ci()
+            assert published_ci.returncode == 0, published_ci.stdout + published_ci.stderr
+            assert "status: ci_published" in published_ci.stdout
+            assert _git(project, "ls-remote", "origin", "refs/heads/marketplace", "refs/tags/v9.9.1") == refs
+        calls = json.loads(calls_path.read_text(encoding="utf-8"))
+        assert [call[:2] for call in calls[1:]] == [
+            ["release","create"], ["release","view"], ["release","create"], ["release","view"]]
         if external_link:
             checkout = tmp_path / "ordinary-checkout"
             _git(tmp_path, "clone", "--branch", "marketplace", str(remote), str(checkout))

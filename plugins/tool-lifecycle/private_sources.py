@@ -8,6 +8,9 @@ from pathlib import Path, PurePosixPath
 import re
 import runpy
 import stat
+import subprocess
+import tempfile
+from urllib.parse import urlencode
 import time
 import urllib.request
 import zipfile
@@ -108,6 +111,55 @@ def project_archive(raw, config):
     return projected, provenance
 
 
+def formal_baseline(target, git, api, destination, target_commit=None):
+    # A failed upload leaves the target published, but never makes it its own baseline.
+    releases = sorted((r for r in json.loads(api('releases?per_page=100'))
+                       if r['draft'] is False and r['prerelease'] is False),
+                      key=lambda r: r['published_at'], reverse=True)
+    if not releases or not re.fullmatch(r'v[0-9]+[.][0-9]+[.][0-9]+', target):
+        raise ValueError('missing formal release history or invalid target')
+    latest = json.loads(api('releases/latest'))['tag_name']
+    if releases[0]['tag_name'] != latest:
+        raise ValueError('inconsistent latest release')
+    if latest == target:
+        releases = releases[1:]
+    if not releases:
+        raise ValueError('missing previous formal release')
+    previous = releases[0]['tag_name']
+    if not re.fullmatch(r'v[0-9]+[.][0-9]+[.][0-9]+', previous) or stable(previous[1:]) >= stable(target[1:]):
+        raise ValueError('invalid previous release')
+    ref = 'refs/tags/' + previous
+    target_ref = 'refs/tags/' + target
+    channel = 'refs/heads/marketplace'
+    refs = {key: oid for oid, key in (line.split() for line in
+            git('ls-remote', 'origin', channel, ref, target_ref).splitlines())}
+    if (ref not in refs or (latest == target and target_ref not in refs)
+            or (target_commit and refs.get(target_ref) != target_commit)
+            or refs.get(channel) != refs.get(target_ref, refs[ref])):
+        raise ValueError('release tag and channel disagree')
+    git('fetch', '--no-tags', 'origin', ref+':'+ref)
+    if git('rev-parse', ref+'^{commit}') != refs[ref]:
+        raise ValueError('previous formal tag changed')
+    # Bound the search by the prior publication, never by the current retry time.
+    query = urlencode(dict(branch='main', event='workflow_dispatch', status='success',
+                           per_page=1, created='<='+releases[0]['published_at']))
+    run, = json.loads(api('actions/workflows/release.yml/runs?'+query))['workflow_runs']
+    artifacts = json.loads(api(f"actions/runs/{run['id']}/artifacts"))['artifacts']
+    artifact, = [a for a in artifacts if a['name']=='dot-release-packages' and a['expired'] is False]
+    checksum = artifact.get('digest') or ''
+    if not re.fullmatch('sha256:[a-f0-9]{64}', checksum):
+        raise ValueError('missing previous artifact digest')
+    payload = api(f"actions/artifacts/{artifact['id']}/zip")
+    if 'sha256:'+digest(payload) != checksum:
+        raise ValueError('previous artifact digest mismatch')
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        if (archive.namelist() != ['dot-release-packages.tar']
+                or archive.infolist()[0].file_size > 500_000_000):
+            raise ValueError('unexpected formal archive members')
+        destination.write_bytes(archive.read('dot-release-packages.tar'))
+    return previous
+
+
 def previous_package(project, git, tag, bundle, name):
     if not re.fullmatch(r'v[0-9]+[.][0-9]+[.][0-9]+', tag):
         raise ValueError('invalid previous tag')
@@ -145,33 +197,56 @@ def check_package_version(previous, version, files, modes):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project', type=Path, required=True)
-    parser.add_argument('--output', type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--output', type=Path)
+    mode.add_argument('--check-tag')
+    parser.add_argument('--expected-check')
     parser.add_argument('--archive-directory', type=Path)
-    parser.add_argument('--previous-tag', required=True)
-    parser.add_argument('--previous-bundle', type=Path, required=True)
     args = parser.parse_args(argv)
-    project, output = args.project.resolve(), args.output.resolve()
-    if output.is_relative_to(project) or project.is_relative_to(output):
+    project = args.project.resolve()
+    output = args.output.resolve() if args.output else None
+    if output and (output.is_relative_to(project) or project.is_relative_to(output)):
         parser.error('private output and source tree must be disjoint')
+    def git(*args):
+        return subprocess.run(['git','-C',str(project),*args],check=True,capture_output=True,text=True,timeout=30).stdout.strip()
+    def api(path):
+        return subprocess.run(['gh','api','repos/liuli195/my-agent-skills/'+path],cwd=project,
+                              check=True,capture_output=True,timeout=120).stdout
+    if git('status','--porcelain'):
+        raise ValueError('private projection requires clean matching formal source')
+    manifest = None
+    if output:
+        path = output / 'snapshots.json'
+        manifest = json.loads(path.read_text(encoding='utf-8'))
+        records = list(manifest['plugins'].values())
+        if not records: raise ValueError('formal own snapshots required first')
+        source = records[0]
+        if (git('rev-parse','HEAD') != source['sourceCommit']
+                or git('rev-parse',source['releaseRef']+'^{commit}') != source['sourceCommit']
+                or any(r.get('accountMode') != 'RELEASE' or r['sourceCommit'] != source['sourceCommit'] for r in records)):
+            raise ValueError('private projection requires clean matching formal source')
+        target = source['releaseRef'].removeprefix('refs/tags/')
+    else:
+        target = args.check_tag
+    with tempfile.TemporaryDirectory() as directory:
+        args.previous_bundle = Path(directory)/'previous.tar'
+        args.previous_tag = formal_baseline(target, git, api, args.previous_bundle,
+                                            source['sourceCommit'] if output else None)
+        return project_private(args, project, git, target, output, manifest)
+
+
+def project_private(args, project, git, target, output, manifest):
     config_path = project / '.release-flow/private-sources.json'
     config = json.loads(config_path.read_text(encoding='utf-8'))
     if config['version'] != 1: raise ValueError('private sources schema mismatch')
-    path = output / 'snapshots.json'; manifest = json.loads(path.read_text(encoding='utf-8'))
-    records = list(manifest['plugins'].values())
-    if not records: raise ValueError('formal own snapshots required first')
-    source = records[0]
-    import subprocess
-    def git(*args):
-        return subprocess.run(['git','-C',str(project),*args],check=True,capture_output=True,text=True,timeout=30).stdout.strip()
-    if (git('status','--porcelain') or git('rev-parse','HEAD') != source['sourceCommit']
-            or git('rev-parse',source['releaseRef']+'^{commit}') != source['sourceCommit']
-            or any(r.get('accountMode') != 'RELEASE' or r['sourceCommit'] != source['sourceCommit'] for r in records)):
-        raise ValueError('private projection requires clean matching formal source')
-    if not config['sources'] or source['releaseRef'] == 'refs/tags/' + args.previous_tag:
+    if not config['sources'] or target == args.previous_tag:
         raise ValueError('a distinct previous private release is required')
+    proof = hashlib.sha256(json.dumps([target, args.previous_tag, git('rev-parse','refs/tags/'+args.previous_tag+'^{commit}'),
+                                       digest(args.previous_bundle.read_bytes())]).encode())
+    pending = {}
     for item in config['sources']:
         name = item['name']; safe_path(name)
-        if '/' in name or name in manifest['plugins']: raise ValueError('private package identity conflict')
+        if '/' in name or name in pending or (output and name in manifest['plugins']): raise ValueError('private package identity conflict')
         if 'packageVersion' not in item:
             raise ValueError('explicit private package version required')
         version = item['packageVersion']
@@ -191,8 +266,6 @@ def main(argv=None):
         runpy.run_path(str(Path(__file__).with_name('pack.py')))['_validate_cloud_metadata'](cloud)
         files['.codex-plugin/plugin.json'] = (json.dumps(cloud,ensure_ascii=False,indent=2)+'\n').encode()
         identity = digest(json.dumps(upstream,sort_keys=True).encode())
-        filename = name+'-'+identity[:20]+'.zip'; artifact = output/filename; directory = output/artifact.stem
-        if directory.exists() or artifact.exists(): raise ValueError('private output already exists; inspect before retry')
         payload = io.BytesIO()
         with zipfile.ZipFile(payload,'w',zipfile.ZIP_DEFLATED) as archive:
             for relative,data in sorted(files.items()):
@@ -202,6 +275,18 @@ def main(argv=None):
         check_package_version(previous, version, files, modes)
         if modes:
             raise ValueError('unexpected executable in private package')
+        proof.update(json.dumps([name,identity,{k:digest(v) for k,v in files.items()},modes],sort_keys=True).encode())
+        pending[name] = version, identity, files, payload, upstream
+    if not output:
+        print(proof.hexdigest())
+        return 0
+    if args.expected_check is not None and args.expected_check != proof.hexdigest():
+        raise ValueError('private release evidence changed after preflight')
+    path = output / 'snapshots.json'
+    source = next(iter(manifest['plugins'].values()))
+    for name, (version, identity, files, payload, upstream) in pending.items():
+        filename = name+'-'+identity[:20]+'.zip'; artifact = output/filename; directory = output/artifact.stem
+        if directory.exists() or artifact.exists(): raise ValueError('private output already exists; inspect before retry')
         directory.mkdir()
         for relative,data in files.items():
             destination=directory/relative; destination.parent.mkdir(parents=True,exist_ok=True); destination.write_bytes(data)
