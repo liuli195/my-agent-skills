@@ -64,3 +64,9 @@ A development installation MUST remain identified as development. PR toolchain a
 - **WHEN** proof is missing or damaged, installed/source content differs, or the implementation has no matching published source
 - **THEN** PR authentication MUST reject with an explicit reason and MUST NOT accept the same-version release identity
 - **THEN** ordinary self-contained tool operations MUST not acquire an execution dependency on the source checkout
+### Requirement: 统一管理第三端插件来源
+本仓 MUST 统一管理 Antigravity（第三端）的全部受管整包，禁止使用临时来源或带版本号的缓存。
+#### Scenario: 选择插件来源
+- **WHEN** 用户选择或切换插件来源
+- **THEN** 自有插件可逐包或批量在开发版与正式版之间双向切换，私有适配包仅用获批正式整包。
+- **THEN** 仅为助手职责所需技能放开自动调用，保留其余第三方设置。
