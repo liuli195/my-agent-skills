@@ -738,7 +738,7 @@ def test_mixed_command_preserves_unselected_and_rejects_lost_ownership(monkeypat
     assert data == before
 
 
-@pytest.mark.parametrize("condition", ["user", "active", "unapproved", "changed", "other-client", "stale", "record-read", "config-read", "not-deleted", "swapped", "missing-id", "busy", "preflight-read", "ok"])
+@pytest.mark.parametrize("condition", ["user", "active", "unapproved", "changed", "other-client", "stale", "record-read", "config-read", "not-deleted", "swapped", "missing-id", "busy", "preflight-read", "swap-file", "swap-folder", "ok"])
 def test_cleanup_only_unused_retired_release(monkeypatch, condition):
     api = skill_api()
     cleanup = api["cleanup_release"]
@@ -747,7 +747,7 @@ def test_cleanup_only_unused_retired_release(monkeypatch, condition):
     base = Path.cwd() / "unused-test"
     root = base / "x" / ("a"*64)
     state, config = Path("record"), Path("config")
-    files = {"resource": b"approved"}
+    files = {"first": b"keep", "dir/resource": b"approved"}
     pkg = {"path":str(root), "source":"refs/tags/v1", "files":api["hashes"](files),
            "snapshot":{"sha256":"a"*64,"packageName":"x"}}
     if condition != "missing-id":
@@ -764,6 +764,7 @@ def test_cleanup_only_unused_retired_release(monkeypatch, condition):
     data = {state:raw, config:cfg}
     removed = []
     identity = [1,2]
+    ids = {root:identity, root/"first":[1,3], root/"dir":[1,4], root/"dir/resource":[1,5]}
     writes = []
     def store(p, old, new):
         writes.append(p)
@@ -773,19 +774,32 @@ def test_cleanup_only_unused_retired_release(monkeypatch, condition):
             data[p] = b'{"other":"modified"}'
             return
         data[p] = old if condition == "record-read" else new
-        if condition == "config-read":
+        if condition == "config-read" and old != new:
+            assert removed == [(root,[1,2])]
             data[config] = b"changed"
+        if condition in ("swap-file","swap-folder") and old == new:
+            ids[root/("dir/resource" if condition=="swap-file" else "dir")] = [2,7]
     def verify(*args):
         if condition == "stale":
             proof["unused"] = False
         if condition=="changed":
             raise ValueError("changed")
+    real_remove = cleanup.__globals__["remove_known_files"]
     for k,v in {"read_optional":data.get,"read_json":lambda _:proof,"verify_packages":verify,
-                "file_identity":lambda p:identity.copy(),"package_files":lambda _:files,
-                "remove_known_files":lambda p,_,identity:removed.append((p,identity)),
+                "file_identity":lambda p:ids[p].copy(),"package_files":lambda _:files,
+                "remove_known_files":lambda p,_,identities:removed.append((p,identities[p])),
                 "replace_bytes":store}.items():
         monkeypatch.setitem(cleanup.__globals__,k,v)
     monkeypatch.setattr(Path,"exists",lambda p: condition=="not-deleted" if p==root else False)
+    if condition in ("swap-file","swap-folder"):
+        monkeypatch.setitem(cleanup.__globals__,"remove_known_files",real_remove)
+        monkeypatch.setattr(Path,"read_bytes",lambda p:files[p.relative_to(root).as_posix()])
+        monkeypatch.setattr(Path,"unlink",lambda p:removed.append(p))
+        monkeypatch.setattr(Path,"rmdir",lambda p:removed.append(p))
+        with pytest.raises(ValueError,match="member changed"):
+            cleanup(args,base,state,config,raw,cfg,saved)
+        assert writes == [state] and not removed and data == {state:raw,config:cfg}
+        return
     if condition in ("missing-id","swapped","busy"):
         args.apply = False
         if condition == "missing-id":
@@ -805,6 +819,9 @@ def test_cleanup_only_unused_retired_release(monkeypatch, condition):
     else:
         with pytest.raises(ValueError):
             cleanup(args,base,state,config,raw,cfg,saved)
+        if condition == "config-read":
+            assert writes==[state,state] and data[config]==b"changed"
+            assert not api["client_record"](json.loads(data[state]),config)["retired"]
         if condition not in ("record-read","config-read","not-deleted"):
             assert not removed
 
@@ -880,9 +897,12 @@ def test_rollback_removes_only_published_packages(monkeypatch, replaced):
     journal["publishedId"] = None
     journal["journalSha256"] = api["journal_digest"](journal)
     pending = data[state] = api["with_record"]({},cfg,journal)
+    def remove(path,contents,identities):
+        assert identities[path/"resource"] == [1,2]
+        removed.append((path,identities[path]))
     for k,v in {"read_optional":data.get,"replace_bytes":lambda p,o,n:data.update({p:n}),
                 "file_identity":lambda p:[1,3 if replaced else 2], "package_files":lambda p:files,
-                "remove_known_files":lambda p,f,identity:removed.append((p,identity))}.items():
+                "remove_known_files":remove}.items():
         monkeypatch.setitem(fn.__globals__,k,v)
     monkeypatch.setattr(Path,"exists",lambda p:p==root and not removed)
     if replaced:
@@ -1274,7 +1294,7 @@ def test_interrupted_switch_validates_only_its_own_journal(isolated_skill_comman
     assert "account-data" not in journal["priorState"]
 
 
-@pytest.mark.parametrize("swap", ["scan","file","folder"])
+@pytest.mark.parametrize("swap", ["scan","file","folder","first-scan-member"])
 def test_first_cleanup_stops_on_identical_directory_swap(monkeypatch, swap):
     api = skill_api()
     fn = api["apply_first_enable"]
@@ -1285,6 +1305,10 @@ def test_first_cleanup_stops_on_identical_directory_swap(monkeypatch, swap):
     def install(path, contents, track):
         track(path,contents,identity.copy())
         return True
+    def member_id(path):
+        if scans and swap=="first-scan-member" and path==root/"nested":
+            return [1,3]
+        return identity.copy()
     def inventory(path):
         scans.append(path)
         if len(scans)==2 and swap=="scan":
@@ -1301,7 +1325,7 @@ def test_first_cleanup_stops_on_identical_directory_swap(monkeypatch, swap):
     def fail(**kwargs):
         raise OSError("registration failed")
     for key,value in {"install_private":install,"package_files":inventory,
-                      "file_identity":lambda p:identity.copy(),"read_optional":lambda p:None}.items():
+                      "file_identity":member_id,"read_optional":lambda p:None}.items():
         monkeypatch.setitem(fn.__globals__,key,value)
     monkeypatch.setattr(Path,"exists",lambda p:False)
     monkeypatch.setattr(Path,"read_bytes",read)
@@ -1310,6 +1334,8 @@ def test_first_cleanup_stops_on_identical_directory_swap(monkeypatch, swap):
     with pytest.raises(ValueError,match="retained"):
         fn(root,files,Path("state"),Path("cfg"),None,None,fail)
     assert len(scans)==2 and not any(owner==3 for owner,_ in removed)
+    if swap=="first-scan-member":
+        assert not removed
 
 
 @pytest.mark.parametrize("busy_at", ["lock","replace"])
@@ -1389,7 +1415,8 @@ def test_legacy_lock_is_preserved_without_writing(monkeypatch):
 
 @pytest.mark.parametrize("swap", ["file","subdirectory","link","junction","empty-folder"])
 def test_cleanup_protects_replaced_members_under_unchanged_root(monkeypatch,swap):
-    fn = skill_api()["remove_known_files"]
+    api = skill_api()
+    fn = api["remove_known_files"]
     root = Path.cwd() / "release"
     nested = root / "a" / "b"
     target = nested / "second"
@@ -1416,7 +1443,7 @@ def test_cleanup_protects_replaced_members_under_unchanged_root(monkeypatch,swap
     monkeypatch.setattr(Path,"unlink",remove)
     monkeypatch.setattr(Path,"rmdir",remove)
     with pytest.raises(ValueError,match="changed|redirected"):
-        fn(root,files,ids[root])
+        fn(root,files,api["cleanup_identities"](root,files,ids[root]))
     assert removed==[root/"first"]+([target] if swap=="empty-folder" else [])
 
 

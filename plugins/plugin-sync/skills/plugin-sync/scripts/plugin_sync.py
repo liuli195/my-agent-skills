@@ -951,10 +951,11 @@ def apply_first_enable(root, files, state, config, old_state, old_config, apply)
         return apply(private_id=identity)
     except Exception as exc:
         if created:
+            identities = cleanup_identities(root, files, identity)
             if (read_optional(state) != old_state or read_optional(config) != old_config
                     or package_files(root) != files or file_identity(root) != identity):
                 raise ValueError(f"recovery blocked; retained {root}: {exc}") from exc
-            remove_known_files(root, files, identity)
+            remove_known_files(root, files, identities)
         raise
 
 
@@ -1170,11 +1171,12 @@ def rollback_switch(state, config, active, journal, check_old, *, base=None, res
             if not root.exists():
                 continue
             assert_unused(root, json_object(raw), config, original)
+            identities = cleanup_identities(root, item["files"], item["identity"])
             files = package_files(root)
             if (hashes(files) != item["files"] or file_identity(root) != item["identity"]
                     or read_optional(state) != active or read_optional(config) != original):
                 raise ValueError(f"changed recovery inputs; retained {root}")
-            remove_known_files(root, files, item["identity"])
+            remove_known_files(root, files, identities)
             if root.exists():
                 raise ValueError(f"recovery directory still present: {root}")
         if read_optional(config) != original:
@@ -1432,17 +1434,27 @@ def switch_command(args, state, config, raw, original, saved, base):
     return 0
 
 
-def remove_known_files(root, files, identity):
+def cleanup_identities(root, files, identity):
+    # Bind all expected members before the first content scan, including their parents.
     identities = {root:identity}
-    folders = {root}
     for relative in files:
         target = root / relative
-        folders.update(p for p in target.parents if p.is_relative_to(root))
+        if not target.is_relative_to(root) or ".." in target.parts:
+            raise ValueError(f"unsafe cleanup member: {target}")
         for path in (target, *target.parents):
             if path in identities:
                 break
             identities[path] = file_identity(check_path(path))
+    return identities
 
+
+def check_cleanup_members(identities):
+    for path, expected in identities.items():
+        if file_identity(check_path(path)) != expected:
+            raise ValueError(f"package member changed; retained {path}")
+
+
+def remove_known_files(root, files, identities):
     def check_member(path):
         check_path(path)
         for member in (path, *path.parents):
@@ -1453,7 +1465,8 @@ def remove_known_files(root, files, identity):
 
     if package_files(root) != files:
         raise ValueError(f"content changed; retained {root}")
-    check_member(root)
+    check_cleanup_members(identities)
+    folders = {root}
     for relative, content in files.items():
         target = root / relative
         check_member(target)
@@ -1461,6 +1474,7 @@ def remove_known_files(root, files, identity):
             raise ValueError(f"cleanup blocked: {target}")
         check_member(target)
         target.unlink()
+        folders.update(p for p in target.parents if p.is_relative_to(root))
     for folder in sorted(folders, key=lambda p: len(p.parts), reverse=True):
         check_member(folder)
         folder.rmdir()
@@ -1485,8 +1499,10 @@ def cleanup_release(args, base, state, config, raw, original, saved):
     identity = old.get("retiredIdentity")
     if identity != file_identity(root):
         raise ValueError(f"missing or changed retired directory identity: {root}")
+    identities = cleanup_identities(root, old["files"], identity)
     files = package_files(root)
     verify_packages({snap["packageName"]:old}, base)
+    check_cleanup_members(identities)
     if (hashes(files) != old["files"] or file_identity(root) != identity
             or read_optional(state) != raw or read_optional(config) != original):
         raise ValueError(f"cleanup inputs changed: {root}")
@@ -1498,7 +1514,7 @@ def cleanup_release(args, base, state, config, raw, original, saved):
         if (read_json(args.unused_proof) != proof or read_optional(state) != raw
                 or read_optional(config) != original):
             raise ValueError(f"cleanup approval or references changed: {root}")
-        remove_known_files(root, files, identity)
+        remove_known_files(root, files, identities)
         if root.exists() or read_optional(config) != original:
             raise ValueError(f"cleanup incomplete or configuration changed: {root}")
         retired = dict(saved["retired"])
