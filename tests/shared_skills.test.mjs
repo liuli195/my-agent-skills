@@ -89,6 +89,9 @@ test("Retro To Issues keeps the review confirmation boundary", async () => {
   );
   assert.match(content, /只在用户审阅后写入/);
   assert.match(content, /此步骤只读。不要创建、评论、重新打开、关闭、编辑或打标签。/);
+  const priority = content.match(/7\. 动态优先级评估。([\s\S]*?)8\. 给用户审阅/)?.[1];
+  assert.match(priority, /降低 1 级.*\s+- 调整后最终为 P3 的问题.*仅在本次报告中列为观察项.*不建单.*不写入/);
+  assert.match(priority, /从 P3 升级的问题.*按最终等级.*审阅.*确认/);
   assert.match(content, /用户确认前，不写入 GitHub。/);
   assert.ok(
     content.indexOf("用户确认前，不写入 GitHub。") < content.indexOf("9. 写入已确认记录"),
