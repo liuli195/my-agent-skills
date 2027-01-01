@@ -139,7 +139,17 @@ class TestWorkspace:
             with zipfile.ZipFile(payload,"w") as archive:
                 archive.write(baseline,"dot-release-packages.tar")
             checksum = "sha256:"+hashlib.sha256(payload.getvalue()).hexdigest()
-            artifact = dict(name="dot-release-packages",expired=False,id=1,digest=checksum)
+            artifact = dict(name="dot-release-packages",expired=False,id=1,digest=checksum,workflow_run={"id":2})
+            # Run 1 published the release but failed its upload. Run 2 is a
+            # later dispatch on main; its head is not the orphan tag commit.
+            runs = [dict(id=2,head_sha="a"*40,updated_at="2026-01-01T00:10:00Z")]
+            if previous == "v2.9.9":
+                unrelated = io.BytesIO()
+                with zipfile.ZipFile(unrelated,"w") as archive:
+                    archive.write(old,"dot-release-packages.tar")
+                other = dict(artifact,id=3,workflow_run={"id":3},
+                             digest="sha256:"+hashlib.sha256(unrelated.getvalue()).hexdigest())
+                runs.insert(0,dict(id=3,head_sha="b"*40,updated_at="2026-01-01T00:15:00Z"))
             releases = [dict(tag_name=previous,published_at="2026-01-01T00:00:00Z",draft=False,prerelease=False)]
             def hosted(command,**kwargs):
                 if command[0] != "gh":
@@ -147,13 +157,19 @@ class TestWorkspace:
                 assert command[1]=="api"
                 endpoint = command[2].split("my-agent-skills/")[1]
                 if endpoint.startswith("actions/workflows/"):
-                    assert "status=success" in endpoint and "created=%3C%3D2026-01-01" in endpoint
-                    response = {"workflow_runs":[{"id":2}]}
+                    assert "status=success" in endpoint
+                    assert "created=" not in endpoint
+                    page = int(endpoint.split("&page=")[1])
+                    response = {"workflow_runs":runs[page-1:page],"total_count":len(runs)}
+                elif endpoint == "actions/runs/3/artifacts":
+                    response = {"artifacts":[other],"total_count":1}
+                elif endpoint == "actions/artifacts/3/zip":
+                    return subprocess.CompletedProcess(command,0,stdout=unrelated.getvalue())
                 elif endpoint == "actions/artifacts/1/zip":
                     return subprocess.CompletedProcess(command,0,stdout=payload.getvalue())
                 else:
                     response = {"releases?per_page=100":releases,"releases/latest":releases[0],
-                                "actions/runs/2/artifacts":{"artifacts":[artifact]}}[endpoint]
+                                "actions/runs/2/artifacts":{"artifacts":[artifact],"total_count":1}}[endpoint]
                 return subprocess.CompletedProcess(command,0,stdout=json.dumps(response).encode())
 
             def check():
@@ -162,6 +178,22 @@ class TestWorkspace:
                 return capture.getvalue().strip()
 
             with patch.object(subprocess,"run",hosted), patch("urllib.request.urlopen",side_effect=lambda *a,**kw:raw.open("rb")):
+                if tag == "v2.9.10":
+                    with patch.dict(artifact,expired=True), pytest.raises(ValueError,match="missing previous formal"):
+                        check()  # The valid 2.9.8 archive cannot substitute for missing 2.9.9.
+                    with patch.dict(artifact,workflow_run={"id":3}), pytest.raises(ValueError,match="owner"):
+                        check()
+                    with patch.dict(other,id=1,digest=checksum), pytest.raises(ValueError,match="ambiguous previous"):
+                        check()
+                    # Authentic archive checksum but the claimed tag belongs to a different commit.
+                    forged = io.BytesIO()
+                    with zipfile.ZipFile(forged,"w") as archive:
+                        archive.writestr("dot-release-packages.tar",old.read_bytes().replace(b"refs/tags/v2.9.8",b"refs/tags/v2.9.9"))
+                    original_archive, unrelated = unrelated, forged
+                    with patch.dict(other,digest="sha256:"+hashlib.sha256(forged.getvalue()).hexdigest()), \
+                            pytest.raises(ValueError,match="tag and commit disagree"):
+                        check()
+                    unrelated = original_archive
                 artifact.pop("digest")
                 with pytest.raises(ValueError,match="missing previous artifact digest"):
                     check()
@@ -192,11 +224,11 @@ class TestWorkspace:
 
         new, evidence = package(approved,"v2.9.9","v2.9.8",old)
         with pytest.raises(ValueError,match="explicit private package"):
-            package(legacy,"v2.9.10","v2.9.9",new)
+            package(legacy,"v2.9.12","v2.9.9",new)
         with pytest.raises(ValueError,match="requires a higher version"):
             package(dict(approved,adaptations=legacy["adaptations"]),"v2.9.11","v2.9.9",new)
-        assert not git(project,"tag","--list","v2.9.1[01]").stdout
-        package(approved,"v2.9.12","v2.9.9",new)
+        assert not git(project,"tag","--list","v2.9.1[12]").stdout
+        package(approved,"v2.9.10","v2.9.9",new)
         git(project, "remote", "set-url", "origin", "https://github.com/liuli195/my-agent-skills.git").check_returncode()
         base = tmp_path/".gemini/plugin-sync/packages"
         prior, files = env["read_private_bundle"](old,proof,legacy,base)

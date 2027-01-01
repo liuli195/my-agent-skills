@@ -111,7 +111,7 @@ def project_archive(raw, config):
     return projected, provenance
 
 
-def formal_baseline(target, git, api, destination, target_commit=None):
+def formal_baseline(target, git, api, destination, target_commit=None, *, project):
     # A failed upload leaves the target published, but never makes it its own baseline.
     releases = sorted((r for r in json.loads(api('releases?per_page=100'))
                        if r['draft'] is False and r['prerelease'] is False),
@@ -140,12 +140,60 @@ def formal_baseline(target, git, api, destination, target_commit=None):
     git('fetch', '--no-tags', 'origin', ref+':'+ref)
     if git('rev-parse', ref+'^{commit}') != refs[ref]:
         raise ValueError('previous formal tag changed')
-    # Bound the search by the prior publication, never by the current retry time.
-    query = urlencode(dict(branch='main', event='workflow_dispatch', status='success',
-                           per_page=1, created='<='+releases[0]['published_at']))
-    run, = json.loads(api('actions/workflows/release.yml/runs?'+query))['workflow_runs']
-    artifacts = json.loads(api(f"actions/runs/{run['id']}/artifacts"))['artifacts']
-    artifact, = [a for a in artifacts if a['name']=='dot-release-packages' and a['expired'] is False]
+    # A later dispatch can finish an earlier release. Its head is main, not
+    # the published orphan commit. Only the authenticated snapshots identify it.
+    sync = runpy.run_path(str(project / 'plugins/plugin-sync/skills/plugin-sync/scripts/plugin_sync.py'))
+    candidate = destination.with_suffix('.candidate')
+    for run in successful_runs(api):
+        if run['updated_at'] < releases[0]['published_at']:
+            continue
+        listing = json.loads(api(f"actions/runs/{run['id']}/artifacts"))
+        if len(listing['artifacts']) != listing['total_count']:
+            raise ValueError('incomplete release artifact listing')
+        for artifact in listing['artifacts']:
+            if artifact['name'] != 'dot-release-packages' or artifact['expired'] is True:
+                continue
+            if artifact['expired'] is not False or artifact['workflow_run']['id'] != run['id']:
+                raise ValueError('unverified release artifact owner')
+            download_bundle(api, artifact, candidate)
+            items = sync['unpack_delivery_bundle'](candidate, None, time.monotonic()+120)
+            manifest = sync['json_object'](items['snapshots.json'][0])
+            identities = {(r['releaseRef'], r['sourceCommit']) for r in manifest['plugins'].values()}
+            if len(identities) != 1:
+                raise ValueError('ambiguous release archive identity')
+            tag_ref, commit = identities.pop()
+            if tag_ref != ref and commit != refs[ref]:
+                continue
+            if (tag_ref, commit) != (ref, refs[ref]):
+                raise ValueError('previous archive tag and commit disagree')
+            if destination.exists():
+                raise ValueError('ambiguous previous formal archive')
+            candidate.rename(destination)
+    if not destination.exists():
+        raise ValueError('missing previous formal archive')
+    return previous
+
+
+def successful_runs(api):
+    seen = set()
+    page = 1
+    while True:
+        query = urlencode(dict(branch='main', event='workflow_dispatch', status='success',
+                               per_page=100, page=page))
+        data = json.loads(api('actions/workflows/release.yml/runs?'+query))
+        for run in data['workflow_runs']:
+            if run['id'] in seen:
+                raise ValueError('duplicate release workflow run')
+            seen.add(run['id'])
+            yield run
+        if len(seen) == data['total_count']:
+            return
+        if not data['workflow_runs'] or len(seen) > data['total_count']:
+            raise ValueError('incomplete release workflow listing')
+        page += 1
+
+
+def download_bundle(api, artifact, destination):
     checksum = artifact.get('digest') or ''
     if not re.fullmatch('sha256:[a-f0-9]{64}', checksum):
         raise ValueError('missing previous artifact digest')
@@ -157,7 +205,6 @@ def formal_baseline(target, git, api, destination, target_commit=None):
                 or archive.infolist()[0].file_size > 500_000_000):
             raise ValueError('unexpected formal archive members')
         destination.write_bytes(archive.read('dot-release-packages.tar'))
-    return previous
 
 
 def previous_package(project, git, tag, bundle, name):
@@ -231,7 +278,7 @@ def main(argv=None):
     with tempfile.TemporaryDirectory() as directory:
         args.previous_bundle = Path(directory)/'previous.tar'
         args.previous_tag = formal_baseline(target, git, api, args.previous_bundle,
-                                            source['sourceCommit'] if output else None)
+                                            source['sourceCommit'] if output else None, project=project)
         return project_private(args, project, git, target, output, manifest)
 
 
