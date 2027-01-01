@@ -1117,8 +1117,23 @@ def assert_unused(root, records, config, original):
             raise ValueError(f"user entry references {root}")
 
 
+def journal_digest(journal):
+    fields = {k:v for k,v in journal.items() if k != "journalSha256"}
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def check_switch_journal(journal, state):
+    required = {"status", "original", "target", "priorState", "created", "publishedId", "journalSha256"}
+    if (set(journal) not in (required, required | {"candidate"})
+            or any(set(item) != {"path", "identity", "files"} for item in journal["created"])):
+        raise ValueError(f"cannot prove switch ownership: unexpected journal fields at {state}")
+    if journal["journalSha256"] != journal_digest(journal):
+        raise ValueError(f"cannot prove switch ownership: journal changed at {state}")
+
+
 def rollback_switch(state, config, active, journal, check_old, *, base=None):
     try:
+        check_switch_journal(journal, state)
         raw = journal["priorState"].encode()
         prior = client_record(json_object(raw), config)
         current_state = json_object(active)
@@ -1168,8 +1183,9 @@ def switch_transaction(state, config, raw, original, final, target, check_old, c
     if read_optional(state) != raw or read_optional(config) != original:
         raise ValueError(f"{state} or {config}: changed before switch")
     check_old()
+    prior = client_record(json_object(raw), config)
     journal = {"status": "switching", "original": original.decode(), "target": target.decode(),
-               "priorState": raw.decode(), "created": [], "publishedId": None}
+               "priorState": with_record({}, config, prior).decode(), "created": [], "publishedId": None}
     if before_commit:
         journal["candidate"] = client_record(json_object(final), config)
     active = None
@@ -1179,9 +1195,12 @@ def switch_transaction(state, config, raw, original, final, target, check_old, c
         candidate = dict(journal, publishedId=identity)
         if created is not None:
             candidate["created"] = [*journal["created"], created]
+        candidate["journalSha256"] = journal_digest(candidate)
         pending = with_record(json_object(raw), config, candidate)
         replace_bytes(state, raw if active is None else active, pending)
         active, journal = pending, candidate
+        if read_optional(state) != pending:
+            raise ValueError(f"switch journal readback mismatch: {state}")
 
     def track(root, files, identity):
         remember(None, {"path":str(root), "identity":identity, "files":hashes(files)})
@@ -1263,10 +1282,7 @@ def verify_packages(packages, base, refresh=()):
 def interrupted_switch(args, state, config, raw, journal, base):
     if args.select or args.bundle or args.evidence or args.refresh or args.cleanup or args.unused_proof:
         raise ValueError(f"interrupted switch: recover {state} first without new selections")
-    required = {"status", "original", "target", "priorState", "created", "publishedId"}
-    if (set(journal) not in (required, required | {"candidate"})
-            or any(set(item) != {"path", "identity", "files"} for item in journal["created"])):
-        raise ValueError(f"cannot prove switch ownership: unexpected journal fields at {state}")
+    check_switch_journal(journal, state)
     prior = client_record(json_object(journal["priorState"].encode()), config)
     if not prior or prior["status"] != "verified":
         raise ValueError(f"missing recovery evidence for {config}")
@@ -1302,6 +1318,8 @@ def fresh_check(state, package, target):
 
 
 def verify_switch_child(args, state, config, raw, original, saved, base):
+    if saved and saved["status"] == "switching":
+        check_switch_journal(saved, state)
     if (args.apply or not saved or saved["status"] != "switching" or saved["target"].encode() != original
             or hashlib.sha256(original).hexdigest() != args.verify_switch):
         raise ValueError(f"invalid verification request: {state}")

@@ -808,6 +808,8 @@ def test_interrupted_switch_does_not_replace_another_writers_identical_config(mo
     data = {state:b"{}",config:b'{"target":true}'}
     journal = {"target":data[config].decode(),"priorState":"{}","original":"{}","publishedId":[1,2]}
     journal.update(status="switching",priorState=api["with_record"]({}, config, {"status":"verified"}).decode())
+    journal["created"] = []
+    journal["journalSha256"] = api["journal_digest"](journal)
     data[state] = api["with_record"]({},config,journal)
     for key, value in {"read_optional":data.get, "replace_bytes":lambda *args:pytest.fail("unexpected write"),
                        "file_identity":lambda p:[2,3]}.items():
@@ -847,6 +849,8 @@ def test_rollback_removes_only_published_packages(monkeypatch, replaced):
     journal = {"priorState":"{}", "original":data[cfg].decode(), "target":"{}",
                "created":[{"path":str(root),"identity":[1,2],"files":api["hashes"](files)}]}
     journal.update(status="switching",priorState=api["with_record"]({}, cfg, {"status":"verified","packages":{}}).decode())
+    journal["publishedId"] = None
+    journal["journalSha256"] = api["journal_digest"](journal)
     pending = data[state] = api["with_record"]({},cfg,journal)
     for k,v in {"read_optional":data.get,"replace_bytes":lambda p,o,n:data.update({p:n}),
                 "file_identity":lambda p:[1,3 if replaced else 2], "package_files":lambda p:files,
@@ -920,8 +924,10 @@ def test_interrupted_rollback_keeps_new_account_receipt(monkeypatch):
     prior = {"status":"verified", "packages":{}}
     record = json.loads(api["with_record"]({}, cfg, prior))
     api["transition"](record, plan)
-    journal = {"priorState":json.dumps(record), "status":"switching",
+    journal = {"priorState":api["with_record"]({},cfg,prior).decode(), "status":"switching",
                "original":"{}", "target":"{}", "created":[]}
+    journal["publishedId"] = None
+    journal["journalSha256"] = api["journal_digest"](journal)
     current = json.loads(api["with_record"](record, cfg, journal))
     api["transition"](current, plan, receipt={"status":"updated","plugin_id":"plugins_example",
                                              "release_id":"release_new","scope":"USER",
@@ -1077,6 +1083,10 @@ def test_switch_journal_failure_uses_last_saved_batch(monkeypatch, failure):
             before_publish([2,3])
         if path == state and new != raw:
             journal = api["client_record"](json.loads(new),cfg)
+            import hashlib
+            fields = {k:v for k,v in journal.items() if k != "journalSha256"}
+            assert journal["journalSha256"] == hashlib.sha256(
+                json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             if (failure == "second-package" and len(journal["created"])==2) or journal["publishedId"]:
                 raise OSError("cannot save pending record")
         data[path] = new
@@ -1097,6 +1107,7 @@ def test_interrupted_switch_rejects_unknown_journal_fields(isolated_skill_comman
     prior = env["with_record"]({},cfg,{"status":"verified","packages":{},"entries":[]})
     journal = {"status":"switching","priorState":prior.decode(),"created":[],"publishedId":None,
                "original":'{"entries":[]}',"target":"{}","unknown":"user edit"}
+    journal["journalSha256"] = env["journal_digest"](journal)
     data[state] = env["with_record"]({"operations":{"receipt":"saved"}},cfg,journal)
     data[cfg] = journal["original"].encode()
     before = dict(data)
@@ -1190,3 +1201,46 @@ def test_rollback_rechecks_identity_immediately_before_mutation(monkeypatch,targ
     with pytest.raises(ValueError, match="ownership"):
         api["enable_skills"](state,cfg,{"a":{"roots":{"root":["a"]}}},set(),True,lambda:None)
     assert cfg not in touched and identity[cfg] == [1,3]
+
+
+@pytest.mark.parametrize("edit", ["original", "missing", "receipt"])
+@pytest.mark.parametrize("apply", [False, True])
+def test_interrupted_switch_validates_only_its_own_journal(isolated_skill_command, capsys, edit, apply):
+    _, env, data, writes, state, cfg, _ = isolated_skill_command
+    prior = {"status":"verified","packages":{},"entries":[]}
+    raw = env["with_record"]({"operations":{"existing":"account-data"}},cfg,prior)
+    original = b'{"entries":[],"theme":"blue"}'
+    target = b'{"entries":[{"path":"new"}],"theme":"blue"}'
+    data.update({state:raw,cfg:original})
+    def interrupt():
+        raise KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        env["switch_transaction"](state,cfg,raw,original,raw,target,lambda:None,interrupt)
+    assert data[cfg] == target
+    current = json.loads(data[state])
+    journal = env["client_record"](current,cfg)
+    if edit == "original":
+        journal["original"] = journal["original"].replace("blue","gold")
+    elif edit == "missing":
+        journal.pop("journalSha256",None)
+    else:
+        current["operations"]["new"] = {"receipt":"saved"}
+        current["skills"]["other"] = {"elsewhere":{"status":"verified","packages":{}}}
+        current["skills"]["antigravity"]["elsewhere"] = {"status":"verified","packages":{}}
+        current["skills"]["antigravity"][str(cfg)] = dict(reversed(journal.items()))
+    data[state] = env["json_bytes"](current)
+    before = dict(data)
+    writes.clear()
+    env["verify_packages"] = lambda *a:None
+    args = ["skills","--client","antigravity","--state",str(state)]
+    code = env["main"](args + (["--apply"] if apply else []))
+    result = json.loads(capsys.readouterr().out)
+    if edit != "receipt":
+        assert data == before and not writes
+        assert code == 1 and result["status"] == "blocked" and "journal" in result["error"]
+    elif apply:
+        assert code == 0 and result["status"] == "restored"
+        assert data == {state:env["with_record"](current,cfg,prior),cfg:original}
+    else:
+        assert code == 1 and result["status"] == "pending" and data == before and not writes
+    assert "account-data" not in journal["priorState"]
