@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import re
 import runpy
 import stat
+import time
 import urllib.request
 import zipfile
 
@@ -53,6 +54,12 @@ def adapt_boolean(raw, rule):
     return raw[:start+a] + str(after).lower().encode() + raw[start+b:]
 
 
+def stable(value):
+    if not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:[.](?:0|[1-9][0-9]*)){2}', value):
+        raise ValueError('invalid stable package version')
+    return tuple(map(int, value.split('.')))
+
+
 def project_archive(raw, config):
     if len(raw) > LIMIT or digest(raw) != config['archiveSha256']:
         raise ValueError('private source archive digest or size mismatch')
@@ -93,10 +100,6 @@ def project_archive(raw, config):
         changed.add(key); projected[rule['path']] = adapt_boolean(projected[rule['path']], rule)
     provenance = {key:config[key] for key in ('repository','commit','version','archiveSha256','license')}
     if 'packageVersion' in config:
-        def stable(value):
-            if not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:[.](?:0|[1-9][0-9]*)){2}', value):
-                raise ValueError('invalid stable package version')
-            return tuple(map(int, value.split('.')))
         if stable(config['packageVersion']) <= stable(config['version']):
             raise ValueError('adapted package must advance beyond upstream')
         provenance['packageVersion'] = config['packageVersion']
@@ -105,11 +108,47 @@ def project_archive(raw, config):
     return projected, provenance
 
 
+def previous_package(project, git, tag, bundle, name):
+    if not re.fullmatch(r'v[0-9]+[.][0-9]+[.][0-9]+', tag):
+        raise ValueError('invalid previous tag')
+    ref = 'refs/tags/' + tag
+    commit = git('rev-parse', ref+'^{commit}')
+    config = json.loads(git('show', commit+':.release-flow/private-sources.json'))
+    approved, = [entry for entry in config['sources'] if entry['name'] == name]
+    sync = runpy.run_path(str(project / 'plugins/plugin-sync/skills/plugin-sync/scripts/plugin_sync.py'))
+    deadline = time.monotonic() + 120
+    items = sync['unpack_delivery_bundle'](bundle, None, deadline)
+    manifest = sync['json_object'](items['snapshots.json'][0])
+    snapshot = sync['snapshot_header'](manifest, name, manifest['plugins'][name]['sha256'], 'RELEASE')
+    if (snapshot['releaseRef'] != ref or snapshot['sourceCommit'] != commit
+            or snapshot['metadataSource']['repository'] != 'liuli195/my-agent-skills'
+            or snapshot['version'] != approved.get('packageVersion', approved['version'])
+            or any(snapshot['upstream'].get(key) != approved.get(key) for key in
+                   ('repository', 'commit', 'version', 'packageVersion', 'archiveSha256', 'license', 'adaptations'))
+            or digest(json.dumps(snapshot['upstream'], sort_keys=True).encode()) != snapshot['inputVersion']):
+        raise ValueError('previous private package does not match the formal tag')
+    files, modes = sync['archive_files'](items, snapshot, deadline)
+    meta = json.loads(files['.codex-plugin/plugin.json'])
+    if meta['name'] != name or meta['version'] != snapshot['version']:
+        raise ValueError('previous private manifest mismatch')
+    return snapshot['version'], files, modes
+
+
+def check_package_version(previous, version, files, modes):
+    old_version, old_files, old_modes = previous
+    if stable(version) < stable(old_version):
+        raise ValueError('private package downgrade')
+    if version == old_version and (files != old_files or modes != old_modes):
+        raise ValueError('changed private package requires a higher version')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--archive-directory', type=Path)
+    parser.add_argument('--previous-tag', required=True)
+    parser.add_argument('--previous-bundle', type=Path, required=True)
     args = parser.parse_args(argv)
     project, output = args.project.resolve(), args.output.resolve()
     if output.is_relative_to(project) or project.is_relative_to(output):
@@ -128,9 +167,15 @@ def main(argv=None):
             or git('rev-parse',source['releaseRef']+'^{commit}') != source['sourceCommit']
             or any(r.get('accountMode') != 'RELEASE' or r['sourceCommit'] != source['sourceCommit'] for r in records)):
         raise ValueError('private projection requires clean matching formal source')
+    if not config['sources'] or source['releaseRef'] == 'refs/tags/' + args.previous_tag:
+        raise ValueError('a distinct previous private release is required')
     for item in config['sources']:
         name = item['name']; safe_path(name)
         if '/' in name or name in manifest['plugins']: raise ValueError('private package identity conflict')
+        if 'packageVersion' not in item:
+            raise ValueError('explicit private package version required')
+        version = item['packageVersion']
+        previous = previous_package(project, git, args.previous_tag, args.previous_bundle, name)
         if args.archive_directory:
             raw = (args.archive_directory / (name+'.zip')).read_bytes()
         else:
@@ -139,7 +184,7 @@ def main(argv=None):
             with urllib.request.urlopen(expected, timeout=30) as response: raw = response.read(LIMIT+1)
         files, upstream = project_archive(raw,item)
         metadata = upstream['metadata']; author = metadata['author']; description = metadata['description']
-        cloud = {'name':name,'version':item.get('packageVersion', item['version']),'author':author,'description':description,'skills':'./skills',
+        cloud = {'name':name,'version':version,'author':author,'description':description,'skills':'./skills',
                  'interface':{'displayName':name,'shortDescription':' '.join(description.splitlines()),
                               'longDescription':description,'developerName':author['name'],
                               'category':item['category'],'capabilities':[]}}
@@ -148,13 +193,23 @@ def main(argv=None):
         identity = digest(json.dumps(upstream,sort_keys=True).encode())
         filename = name+'-'+identity[:20]+'.zip'; artifact = output/filename; directory = output/artifact.stem
         if directory.exists() or artifact.exists(): raise ValueError('private output already exists; inspect before retry')
-        directory.mkdir()
-        with zipfile.ZipFile(artifact,'w',zipfile.ZIP_DEFLATED) as archive:
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload,'w',zipfile.ZIP_DEFLATED) as archive:
             for relative,data in sorted(files.items()):
-                destination=directory/relative; destination.parent.mkdir(parents=True,exist_ok=True); destination.write_bytes(data)
                 archive.writestr(relative,data)
+            modes = {entry.filename: (entry.external_attr >> 16) & 0o111 for entry in archive.infolist()
+                     if (entry.external_attr >> 16) & 0o111}
+        check_package_version(previous, version, files, modes)
+        if modes:
+            raise ValueError('unexpected executable in private package')
+        directory.mkdir()
+        for relative,data in files.items():
+            destination=directory/relative; destination.parent.mkdir(parents=True,exist_ok=True); destination.write_bytes(data)
+            if destination.stat().st_mode & 0o111:
+                raise ValueError('unexpected executable in expanded private package')
+        artifact.write_bytes(payload.getvalue())
         manifest['plugins'][name] = {**{k:source[k] for k in ('sourceCommit','sourceDirty','accountMode','releaseRef')},
-            'packageName':name,'version':item.get('packageVersion', item['version']),'inputVersion':identity,'artifact':filename,'sha256':digest(artifact.read_bytes()),
+            'packageName':name,'version':version,'inputVersion':identity,'artifact':filename,'sha256':digest(artifact.read_bytes()),
             'sizeBytes':artifact.stat().st_size,'pluginPath':str(directory),'metadataSource':{'repository':source['metadataSource']['repository']},'upstream':upstream}
     temporary=path.with_suffix('.private.tmp');temporary.write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n',encoding='utf-8');temporary.replace(path)
     print(json.dumps({'status':'packaged','manifest':str(path),'runtimeVerification':'pending'}))

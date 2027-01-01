@@ -152,7 +152,15 @@ def test_release_workflow_uploads_complete_packages_after_publication_without_ac
     assert names.index(publish["name"]) < names.index(build["name"]) < names.index(upload["name"])
     assert "ci-publish" in publish["run"]
     assert publish["if"] == build["if"] == upload["if"] == "env.FIRST_PUBLISH_REQUIRED != 'true'"
+    baseline = steps[names.index("Pin previous formal private packages")]
+    assert names.index(baseline["name"]) < names.index(publish["name"])
+    assert baseline["if"] == publish["if"]
+    for required in ("releases/latest", "refs/heads/marketplace", "status=success",
+                     "dot-release-packages", "sha256sum --check", "set -euo pipefail"):
+        assert required in baseline["run"]
     script = build["run"]
+    assert '--previous-tag "$PREVIOUS_TAG" --previous-bundle "$RUNNER_TEMP/previous.tar"' in script
+    assert script.index("private_sources.py") < script.index("--previous-bundle") < script.index("tar -cf")
     assert 'git -C source fetch --no-tags origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"' in script
     assert 'git -C source checkout --detach "refs/tags/$RELEASE_TAG"' in script
     assert 'python source/plugins/tool-lifecycle/pack.py snapshots "$RUNNER_TEMP/dot-release-packages"' in script
@@ -217,3 +225,20 @@ def test_private_projection_keeps_original_files_and_rejects_changed_inputs():
     for bad in ({**config, "archiveSha256": "0" * 64}, {**config, "skills": []},
                 {**config, "license": {"path": "LICENSE", "sha256": "0" * 64}}):
         with __import__("pytest").raises(ValueError): module["project_archive"](archive.getvalue(), bad)
+
+def test_private_package_compares_previous_formal_bytes_and_permissions():
+    import pytest
+    module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "plugins/tool-lifecycle/private_sources.py"))
+    check = module["check_package_version"]
+    files = {"skills/a/tool": b"old"}
+    old = ("1.3.3", files, {})
+    check(old, "1.3.3", files, {})
+    check(old, "1.3.4", {"skills/a/tool":b"new"}, {})
+    check(("1.3.2", files, {}), "1.3.3", files, {})
+    for version, candidate, modes in (("1.3.2", files, {}), ("1.3.3", {}, {}),
+                                      ("1.3.3", {"skills/a/tool":b"new"}, {}),
+                                      ("1.3.3", files, {"skills/a/tool":0o111})):
+        with pytest.raises(ValueError):
+            check(old, version, candidate, modes)
+    with pytest.raises(SystemExit):
+        module["main"](["--project", "test", "--output", "out"])

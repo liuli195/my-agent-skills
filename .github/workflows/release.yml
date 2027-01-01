@@ -129,6 +129,28 @@ jobs:
         if: env.FIRST_PUBLISH_REQUIRED == 'true'
         run: echo "First npm publication needs npm login, two-factor authentication, and Trusted Publisher preparation; candidates were uploaded."
 
+      - name: Pin previous formal private packages
+        if: env.FIRST_PUBLISH_REQUIRED != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          previous="$(gh api "$repo/releases/latest" --jq .tag_name)"
+          [[ "$previous" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ && "$previous" != "$RELEASE_TAG" ]]
+          git -C source fetch --no-tags origin "refs/tags/$previous:refs/tags/$previous"
+          [[ "$(git -C source rev-parse "refs/tags/$previous^{commit}")" == "$(git -C source ls-remote origin refs/heads/marketplace | cut -f1)" ]]
+          echo "PREVIOUS_TAG=$previous" >> "$GITHUB_ENV"
+          run_id="$(gh api "$repo/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=1" --jq '.workflow_runs[0].id')"
+          artifact="$(gh api "$repo/actions/runs/$run_id/artifacts" --jq '.artifacts[] | select(.name=="dot-release-packages" and .expired==false) | [.id,.digest] | @tsv')"
+          [[ "$artifact" != *$'\n'* ]]
+          read -r id checksum <<< "$artifact"
+          [[ "$id" =~ ^[0-9]+$ && "$checksum" =~ ^sha256:[a-f0-9]{64}$ ]]
+          gh api "$repo/actions/artifacts/$id/zip" > "$RUNNER_TEMP/previous.zip"
+          echo "${checksum#sha256:}  $RUNNER_TEMP/previous.zip" | sha256sum --check
+          unzip -p "$RUNNER_TEMP/previous.zip" dot-release-packages.tar > "$RUNNER_TEMP/previous.tar"
+
       - name: Publish verified MySpec npm package
         if: env.FIRST_PUBLISH_REQUIRED != 'true'
         shell: bash
@@ -179,7 +201,8 @@ jobs:
           git -C source checkout --detach "refs/tags/$RELEASE_TAG"
           python source/plugins/tool-lifecycle/pack.py snapshots "$RUNNER_TEMP/dot-release-packages" \
             --project source --account-mode RELEASE --release-ref "$RELEASE_TAG"
-          python source/plugins/tool-lifecycle/private_sources.py --project source --output "$RUNNER_TEMP/dot-release-packages"
+          python source/plugins/tool-lifecycle/private_sources.py --project source --output "$RUNNER_TEMP/dot-release-packages" \
+            --previous-tag "$PREVIOUS_TAG" --previous-bundle "$RUNNER_TEMP/previous.tar"
           tar -cf "$RUNNER_TEMP/dot-release-packages.tar" -C "$RUNNER_TEMP/dot-release-packages" .
 
       - name: Upload complete dot release packages
