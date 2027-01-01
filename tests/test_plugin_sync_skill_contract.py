@@ -459,6 +459,8 @@ def test_failed_pending_retry_keeps_entry_snapshot(monkeypatch, fault):
 def isolated_skill_command(monkeypatch, capsys):
     main = skill_api()["main"]
     env = main.__globals__
+    from contextlib import nullcontext
+    monkeypatch.setitem(env, "skills_lock", nullcontext)
     project = PLUGIN_SYNC_ROOT.parents[3]
     home = project / "fake-user"
     state, config = home / "state.json", home / ".gemini/config/skills.json"
@@ -628,7 +630,9 @@ def test_switch_transaction_checks_restored_packages_and_protects_edits(monkeypa
     else:
         with pytest.raises(ValueError, match="not restored" if fault in ("lost","concurrent") else "restored and verified"):
             run()
-        if fault == "concurrent":
+        if fault == "lost":
+            assert data[config] == target
+        elif fault == "concurrent":
             assert data[config] == b'{"user":2}'
         else:
             assert data[config] == old and checked[-1] == "old"
@@ -663,6 +667,8 @@ def test_real_old_resources_required_even_if_path_exists(monkeypatch):
 def test_mixed_command_preserves_unselected_and_rejects_lost_ownership(monkeypatch, capsys):
     main = skill_api()["main"]
     env = main.__globals__
+    from contextlib import nullcontext
+    monkeypatch.setitem(env, "skills_lock", nullcontext)
     project = PLUGIN_SYNC_ROOT.parents[3]
     home = project / "test-profile"
     monkeypatch.setattr(Path, "home", lambda: home)
@@ -680,7 +686,7 @@ def test_mixed_command_preserves_unselected_and_rejects_lost_ownership(monkeypat
             before_publish([2,3])
         data[path] = new
     new = dict(old["p1"], path=str(home/"release"), source="refs/tags/v1", roots={str(home/"release/skills"):["a1"]},
-               snapshot={}, modes={}, files={})
+               snapshot={"packageName":"p1"}, modes={}, files={})
     for key, value in {"read_optional":data.get, "replace_bytes":replace, "MAIN_PROJECT":project,
                        "development_packages":lambda *args:dict(old), "read_json":lambda _: {},
                        "verify_packages":lambda pkg,*a:dict(pkg), "user_skills":lambda *_:set(),
@@ -696,13 +702,20 @@ def test_mixed_command_preserves_unselected_and_rejects_lost_ownership(monkeypat
     recorded = env["client_record"](json.loads(data[state]), config)
     assert recorded["packages"] == {**old, "p1":new}
     assert json.loads(data[config])["entries"][2:] == owned[2:]
+    assert main(["skills","--client","antigravity","--state",str(state),"--select","p1=dev","--apply"]) == 0
+    capsys.readouterr()
+    new["files"] = {"resource":"different"}
+    before = dict(data)
+    assert main(args + ["--apply"]) == 1
+    assert "same version with different content" in json.loads(capsys.readouterr().out)["error"]
+    assert data == before
     data[config] = b'{"entries":[]}'
     before = dict(data)
     assert main(args + ["--apply"]) == 1
     assert data == before
 
 
-@pytest.mark.parametrize("condition", ["user", "active", "unapproved", "changed", "other-client", "ok"])
+@pytest.mark.parametrize("condition", ["user", "active", "unapproved", "changed", "other-client", "stale", "record-read", "config-read", "not-deleted", "ok"])
 def test_cleanup_only_unused_retired_release(monkeypatch, condition):
     api = skill_api()
     cleanup = api["cleanup_release"]
@@ -725,20 +738,28 @@ def test_cleanup_only_unused_retired_release(monkeypatch, condition):
              "configSha256":hashlib.sha256(cfg).hexdigest()}
     data = {state:raw, config:cfg}
     removed = []
+    def store(p, old, new):
+        data[p] = old if condition == "record-read" else new
+        if condition == "config-read":
+            data[config] = b"changed"
     def verify(*args):
+        if condition == "stale":
+            proof["unused"] = False
         if condition=="changed":
             raise ValueError("changed")
     for k,v in {"read_optional":data.get,"read_json":lambda _:proof,"verify_packages":verify,
                 "package_files":lambda _:files,"remove_known_files":lambda p,_:removed.append(p),
-                "replace_bytes":lambda p,old,new:data.update({p:new})}.items():
+                "replace_bytes":store}.items():
         monkeypatch.setitem(cleanup.__globals__,k,v)
+    monkeypatch.setattr(Path,"exists",lambda p: condition=="not-deleted" if p==root else False)
     if condition=="ok":
         assert cleanup(args,base,state,config,raw,cfg,saved)==0
         assert removed==[root]
     else:
         with pytest.raises(ValueError):
             cleanup(args,base,state,config,raw,cfg,saved)
-        assert not removed
+        if condition not in ("record-read","config-read","not-deleted"):
+            assert not removed
 
 
 def test_failed_fresh_check_preserves_recovery_record_if_old_resource_lost(monkeypatch):
@@ -755,9 +776,9 @@ def test_failed_fresh_check_preserves_recovery_record_if_old_resource_lost(monke
         raise ValueError("lost old resource")
     for key, value in {"read_optional":data.get, "replace_bytes":replace, "file_identity":lambda p:[1,2]}.items():
         monkeypatch.setitem(switch.__globals__,key,value)
-    with pytest.raises(ValueError, match="not restored"):
+    with pytest.raises(ValueError, match="new process failed.*not restored.*lost old resource"):
         switch(state, config, b"{}", b"{}", b'{"new":true}', b'{"config":true}',
-               lambda:None, lambda:None, after_commit=failed, check_restored=failed)
+               lambda:None, lambda:None, before_commit=lambda: (_ for _ in ()).throw(ValueError("new process failed")), check_restored=failed)
     assert api["client_record"](json.loads(data[state]), config)["status"] == "switching"
 
 
@@ -771,3 +792,97 @@ def test_interrupted_switch_does_not_replace_another_writers_identical_config(mo
         monkeypatch.setitem(fn.__globals__,key,value)
     with pytest.raises(ValueError, match="cannot prove ownership"):
         fn(state,config,data[state],journal,lambda:None)
+
+def test_self_switch_stays_pending_until_child_passes(monkeypatch):
+    api = skill_api()
+    fn = api["switch_transaction"]
+    state, cfg = Path("record"), Path("cfg")
+    data = {state:b"{}", cfg:b"{}"}
+    def replace(path, old, value, before_publish=None):
+        if before_publish:
+            before_publish([1,2])
+        data[path] = value
+    def interrupt():
+        raise KeyboardInterrupt()
+    for k,v in {"read_optional":data.get, "replace_bytes":replace}.items():
+        monkeypatch.setitem(fn.__globals__,k,v)
+    with pytest.raises(KeyboardInterrupt):
+        fn(state,cfg,b"{}",b"{}",b'{"verified":true}',b'{"target":true}',lambda:None,lambda:None,
+           before_commit=interrupt)
+    assert api["client_record"](json.loads(data[state]),cfg)["status"] == "switching"
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_rollback_removes_only_published_packages(monkeypatch, replaced):
+    api = skill_api()
+    fn = api["rollback_switch"]
+    state, cfg = Path("record"), Path("cfg")
+    data = {state:b'{"pending":true}',cfg:b'{"entries":[]}'}
+    base = Path.cwd() / "fake"
+    root = base / "x" / ("a"*64)
+    files = {"resource":b"ok"}
+    removed = []
+    journal = {"priorState":"{}", "original":data[cfg].decode(), "target":"{}",
+               "created":[{"path":str(root),"identity":[1,2],"files":api["hashes"](files)}]}
+    for k,v in {"read_optional":data.get,"replace_bytes":lambda p,o,n:data.update({p:n}),
+                "file_identity":lambda p:[1,3 if replaced else 2], "package_files":lambda p:files,
+                "remove_known_files":lambda p,f:removed.append(p)}.items():
+        monkeypatch.setitem(fn.__globals__,k,v)
+    monkeypatch.setattr(Path,"exists",lambda p:p==root and not removed)
+    if replaced:
+        with pytest.raises(ValueError,match="changed recovery inputs"):
+            fn(state,cfg,data[state],journal,lambda:None,base=base)
+        assert not removed and data[state] == b'{"pending":true}'
+    else:
+        fn(state,cfg,data[state],journal,lambda:None,base=base)
+        assert removed == [root]
+
+
+@pytest.mark.parametrize("fault", ["tail", "shared", "ok"])
+def test_tagged_inputs_and_shared_resource(monkeypatch, fault):
+    import hashlib
+    api = skill_api()
+    record = {"releaseInputs":["plugins/x","plugins/tool-lifecycle/python/management.py"],
+              "releaseShape":"npm"}
+    snap = {"packageName":"x","releaseRef":"refs/tags/v1","metadataSource":{"repository":"repo"}}
+    inputs = {"plugins/tool-lifecycle/pack.py":(420,b"pack"),
+              "plugins/tool-lifecycle/python/management.py":(420,b"shared"),
+              "plugins/x/python/management.py":(420,b"stub")}
+    digest = hashlib.sha256(json.dumps(dict(record,snapshotRepository="repo",snapshotAccountMode="RELEASE",
+                                            snapshotReleaseRef=snap["releaseRef"]),sort_keys=True).encode())
+    digest.update(b"pack")
+    for path in sorted(inputs)[1:]:
+        digest.update(path.encode()+b"\x00420\x00"+inputs[path][1]+b"\x00")
+    snap["inputVersion"] = digest.hexdigest()
+    if fault=="tail":
+        snap["inputVersion"] = snap["inputVersion"][:20]+"0"*44
+    files = {"python/management.py":b"wrong" if fault=="shared" else b"shared"}
+    if fault=="ok":
+        api["check_tag_inputs"](record,snap,inputs,files)
+    else:
+        with pytest.raises(ValueError,match="inputVersion" if fault=="tail" else "management.py"):
+            api["check_tag_inputs"](record,snap,inputs,files)
+
+
+def test_apply_lock_conflict_prevents_read_or_write(monkeypatch,capsys):
+    main = skill_api()["main"]
+    monkeypatch.setattr(Path, "home", lambda: Path.cwd() / "fake")
+    def busy(*args):
+        raise ValueError("busy")
+    monkeypatch.setitem(main.__globals__, "skills_lock", busy)
+    monkeypatch.setitem(main.__globals__, "read_optional", lambda p:pytest.fail("read before lock"))
+    assert main(["skills","--client","antigravity","--state",str(Path.cwd()/"record"),"--apply"])==1
+    assert "busy" in capsys.readouterr().out
+
+def test_child_executes_selected_tool(monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+    calls = []
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=b'{"status":"checked"}')
+    monkeypatch.setattr(subprocess, "run", run)
+    package = Path.cwd() / "selected-package"
+    skill_api()["fresh_check"](Path("record"), {"path":str(package)}, b"target")
+    assert Path(calls[0][2]) == package / "skills/plugin-sync/scripts/plugin_sync.py"
+    assert "--verify-switch" in calls[0] and "--apply" not in calls[0]

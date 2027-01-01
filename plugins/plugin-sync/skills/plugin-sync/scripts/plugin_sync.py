@@ -1,6 +1,7 @@
 """Offline preparation and receipts; Creator calls belong to the host skill."""
 from __future__ import annotations
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -559,13 +560,13 @@ def package_record(root, name, files, expected=None):
             "roots": skill_roots(root, files, meta["skills"])}
 
 
-def source_git(*args):
+def source_git(*args, request=None):
     import subprocess
     result = subprocess.run(["git", "--no-optional-locks", "-C", str(MAIN_PROJECT), *args],
-                            capture_output=True, timeout=30)
+                            capture_output=True, timeout=30, input=request)
     if result.returncode:
         raise ValueError(f"cannot verify main source: {args[0]}")
-    return result.stdout.decode().strip()
+    return result.stdout if request is not None else result.stdout.decode().strip()
 
 
 def development_packages(selected=None):
@@ -866,7 +867,7 @@ def enable_skills(state, config, packages, occupied, apply, verify, *, initial=N
     return "applied"
 
 
-def install_private(root, files, modes=None):
+def install_private(root, files, modes=None, track=None):
     check_path(root)
     created = not root.exists()
     if created:
@@ -882,6 +883,8 @@ def install_private(root, files, modes=None):
                     path.chmod(path.stat().st_mode | modes[key])
             if package_files(staged) != files or root.exists():
                 raise ValueError("private staging or destination changed")
+            if track:
+                track(root, files, file_identity(staged))
             staged.rename(root)
     if package_files(root) != files:
         raise ValueError("private package content mismatch")
@@ -943,12 +946,80 @@ def release_update(old, new):
     return new
 
 
+def tagged_inputs(commit, names):
+    import ast
+    import io
+    registry_path = "plugins/release-flow/skills/release-flow/scripts/release_flow.py"
+    tree = ast.parse(source_git("show", commit + ":" + registry_path))
+    registry, = [ast.literal_eval(node.value) for node in tree.body
+                 if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "PLUGIN_REGISTRY"]
+    paths = {"plugins/tool-lifecycle/pack.py"}
+    for name in names:
+        paths.update(registry[name]["releaseInputs"])
+    entries = {}
+    for entry in source_git("ls-tree", "-rz", commit, "--", *sorted(paths)).rstrip("\0").split("\0"):
+        header, path = entry.split("\t", 1)
+        mode, kind, oid = header.split()
+        if kind != "blob" or mode not in ("100644", "100755"):
+            raise ValueError(f"unexpected release input: {path}")
+        entries[path] = (int(mode, 8) & 0o777, oid)
+    stream = io.BytesIO(source_git("cat-file", "--batch", request="".join(
+        oid + "\n" for _, oid in entries.values()).encode()))
+    inputs = {}
+    for path, (mode, oid) in entries.items():
+        actual, kind, size = stream.readline().split()
+        content = stream.read(int(size))
+        if actual.decode() != oid or kind != b"blob" or len(content) != int(size) or stream.read(1) != b"\n":
+            raise ValueError(f"cannot read release input: {path}")
+        inputs[path] = mode, content
+    return registry, inputs
+
+
+def check_tag_inputs(record, snap, inputs, files):
+    paths = record["releaseInputs"]
+    name = snap["packageName"]
+    if paths[0] != f"plugins/{name}":
+        raise ValueError(f"unexpected release root: {name}")
+    registered = dict(record, snapshotRepository=snap["metadataSource"]["repository"],
+                      snapshotAccountMode="RELEASE", snapshotReleaseRef=snap["releaseRef"])
+    digest = hashlib.sha256(json.dumps(registered, sort_keys=True).encode())
+    digest.update(inputs["plugins/tool-lifecycle/pack.py"][1])
+    expected = {}
+    for raw in sorted(inputs):
+        path = PurePosixPath(raw)
+        if not any(path.is_relative_to(p) for p in paths):
+            continue
+        if set(path.parts) & {"__pycache__", "node_modules", ".git"} or path.suffix == ".pyc":
+            continue
+        mode, content = inputs[raw]
+        digest.update(raw.encode() + b"\0" + str(mode).encode() + b"\0" + content + b"\0")
+        if path.is_relative_to(paths[0]):
+            expected[path.relative_to(paths[0]).as_posix()] = content
+    if digest.hexdigest() != snap["inputVersion"]:
+        raise ValueError(f"{name}: release inputVersion mismatch")
+    if record.get("releaseShape") == "npm":
+        for key in (".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json"):
+            expected.pop(key, None)
+    if record.get("commandTool") or record.get("releaseShape") == "npm":
+        expected["python/management.py"] = inputs["plugins/tool-lifecycle/python/management.py"][1]
+    if files.keys() != expected.keys():
+        raise ValueError(f"{name}: release inventory mismatch: {sorted(expected.keys() ^ files.keys())}")
+    for key, content in expected.items():
+        if key == ".codex-plugin/plugin.json":  # pack.py enriches this manifest for account delivery.
+            for metadata in (json.loads(files[key]), json.loads(content)):
+                if metadata["name"] != name or metadata["version"] != snap["version"]:
+                    raise ValueError(f"release manifest mismatch: {name}/{key}")
+        elif files[key] != content:
+            raise ValueError(f"{name}: release resource mismatch: {key}")
+
+
 def release_candidates(names, bundle, evidence, base):
     deadline = time.monotonic() + 120
     items = unpack_delivery_bundle(bundle, None, deadline)
     manifest = json_object(items["snapshots.json"][0])
     release = evidence["release"]
     results = {}
+    tagged = None
     for name in names:
         snap = snapshot_header(manifest, name, evidence["expectedSha256"][name], "RELEASE")
         check_release(snap, release)
@@ -958,18 +1029,13 @@ def release_candidates(names, bundle, evidence, base):
         files, modes = archive_files(items, snap, deadline)
         root = base / name / snap["sha256"]
         record = package_record(root, name, files)
-        prefix = f"plugins/{name}/"
-        paths = source_git("ls-tree", "-r", "--name-only", ref, "--", prefix).splitlines()
-        expected = {p.removeprefix(prefix) for p in paths}
-        if "package.json" in expected:
-            expected -= {".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json"}
-        if files.keys() != expected:
-            raise ValueError(f"{name}: release inventory mismatch: {sorted(expected ^ files.keys())}")
-        for client in (".codex-plugin", ".claude-plugin"):
-            key = client + "/plugin.json"
-            for metadata in (json.loads(files[key]), json.loads(source_git("show", ref + ":" + prefix + key))):
-                if metadata["name"] != name or metadata["version"] != snap["version"]:
-                    raise ValueError(f"release manifest mismatch: {name}/{key}")
+        if tagged is None:
+            tagged = tagged_inputs(snap["sourceCommit"], names)
+        registry, inputs = tagged
+        check_tag_inputs(registry[name], snap, inputs, files)
+        other = json.loads(files[".claude-plugin/plugin.json"])
+        if other["name"] != name or other["version"] != snap["version"]:
+            raise ValueError(f"release manifest mismatch: {name}")
         results[name] = (dict(record, source=ref, snapshot=snap, release=release, modes=modes), files)
     return results
 
@@ -981,10 +1047,23 @@ def file_identity(path):
     return [info.st_dev, info.st_ino]
 
 
-def rollback_switch(state, config, active, journal, check_old):
+def assert_unused(root, records, config, original):
+    for client in records.get("skills", {}).values():
+        for entry in client.values():
+            if entry.get("status") != "verified" or any(
+                    Path(p["path"]).is_relative_to(root) for p in entry["packages"].values()):
+                raise ValueError(f"still in use or unknown: {root}")
+    for entry in json_object(original)["entries"]:
+        path = (config.parent / Path(entry["path"]).expanduser()).resolve()
+        if path.is_relative_to(root) or root.is_relative_to(path):
+            raise ValueError(f"user entry references {root}")
+
+
+def rollback_switch(state, config, active, journal, check_old, *, base=None):
     try:
         raw = journal["priorState"].encode()
         original, target = journal["original"].encode(), journal["target"].encode()
+        check_old()
         if read_optional(state) != active:
             raise ValueError(f"concurrent record change: {state}")
         current = read_optional(config)
@@ -995,6 +1074,21 @@ def rollback_switch(state, config, active, journal, check_old):
         if read_optional(config) != original:
             raise ValueError(f"configuration recovery failed: {config}")
         check_old()
+        for item in reversed(journal.get("created", [])):
+            root = check_path(Path(item["path"]))
+            if (root.parent.parent != base or not re.fullmatch("[a-f0-9]{64}", root.name)
+                    or not re.fullmatch("[a-z0-9-]+", root.parent.name)):
+                raise ValueError(f"unsafe recovery directory: {root}")
+            if not root.exists():
+                continue
+            assert_unused(root, json_object(raw), config, original)
+            files = package_files(root)
+            if (hashes(files) != item["files"] or file_identity(root) != item["identity"]
+                    or read_optional(state) != active or read_optional(config) != original):
+                raise ValueError(f"changed recovery inputs; retained {root}")
+            remove_known_files(root, files)
+            if root.exists():
+                raise ValueError(f"recovery directory still present: {root}")
         if read_optional(config) != original:
             raise ValueError(f"configuration changed during recovery: {config}")
         replace_bytes(state, active, raw)
@@ -1005,22 +1099,32 @@ def rollback_switch(state, config, active, journal, check_old):
 
 
 def switch_transaction(state, config, raw, original, final, target, check_old, check_new,
-                       *, after_commit=None, check_restored=None):
+                       *, before_commit=None, check_restored=None, installs=(), base=None):
     if read_optional(state) != raw or read_optional(config) != original:
         raise ValueError(f"{state} or {config}: changed before switch")
     check_old()
     journal = {"status": "switching", "original": original.decode(), "target": target.decode(),
-               "priorState": raw.decode()}
+               "priorState": raw.decode(), "created": [], "publishedId": None}
+    if before_commit:
+        journal["candidate"] = client_record(json_object(final), config)
     active = None
 
     def remember(identity):
         nonlocal active
         journal["publishedId"] = identity
         pending = with_record(json_object(raw), config, journal)
-        replace_bytes(state, raw, pending)
+        replace_bytes(state, raw if active is None else active, pending)
         active = pending
 
+    def track(root, files, identity):
+        journal["created"].append({"path":str(root), "identity":identity, "files":hashes(files)})
+        remember(None)
+
     try:
+        for root, files, modes in installs:
+            install_private(root, files, modes, track)
+        if base is not None:
+            check_new()
         if original != target:
             replace_bytes(config, original, target, before_publish=remember)
         else:
@@ -1028,26 +1132,26 @@ def switch_transaction(state, config, raw, original, final, target, check_old, c
         if read_optional(config) != target or read_optional(state) != active:
             raise ValueError("switch readback mismatch")
         check_new()
+        if before_commit:
+            before_commit()
         if read_optional(config) != target:
             raise ValueError(f"{config}: changed while checking new packages")
         replace_bytes(state, active, final)
         active = final
         if read_optional(state) != final or read_optional(config) != target:
             raise ValueError("final switch readback mismatch")
-        if after_commit:
-            after_commit()
-            if read_optional(state) != final or read_optional(config) != target:
-                raise ValueError("inputs changed during new process verification")
     except Exception as exc:
         if active is None:
             raise
-        if active == final:
-            pending = with_record(json_object(raw), config, journal)
-            if read_optional(state) != final:
-                raise ValueError(f"not restored: concurrent record change at {state}") from exc
-            replace_bytes(state, final, pending)
-            active = pending
-        rollback_switch(state, config, active, journal, check_restored or check_old)
+        try:
+            if active == final:
+                pending = with_record(json_object(raw), config, journal)
+                replace_bytes(state, final, pending)
+                active = pending
+            rollback_switch(state, config, active, journal, check_restored or check_old, base=base)
+        except Exception as recovery:
+            raise ValueError(f"switch failed: {exc}; attempted rollback of {config} and {state}; "
+                             f"{recovery}; retain evidence and recheck before retrying") from recovery
         raise ValueError(f"switch failed: {exc}; old sources restored and verified") from exc
 
 
@@ -1095,20 +1199,52 @@ def interrupted_switch(args, state, config, raw, journal, base):
     if not prior or prior["status"] != "verified":
         raise ValueError(f"missing recovery evidence for {config}")
     if args.apply:
-        rollback_switch(state, config, raw, journal, lambda: verify_packages(prior["packages"], base))
+        def check_prior():
+            packages = prior["packages"]
+            verify_packages(packages, base)
+            current = json_object(journal["original"].encode())
+            users = {"entries":[e for e in current["entries"] if e not in prior["entries"]]}
+            switch_entries(current, prior["entries"], packages, packages, user_skills(users, config, packages))
+        rollback_switch(state, config, raw, journal, check_prior, base=base)
     print(json.dumps({"status": "restored" if args.apply else "pending", "phase": "switching",
                       "reason": "interrupted switch", "state": str(state), "config": str(config)}))
     return 0 if args.apply else 1
 
 
-def fresh_check(state):
+def sync_script(package):
+    return Path(package["path"]) / "skills/plugin-sync/scripts/plugin_sync.py"
+
+
+def fresh_check(state, package, target):
     import subprocess
     import sys
-    cmd = [sys.executable, "-B", str(Path(__file__).resolve()), "skills", "--client", "antigravity",
-           "--state", str(state)]
-    child = subprocess.run(cmd, capture_output=True, timeout=120)
+    script = sync_script(package)
+    cmd = [sys.executable, "-B", str(script), "skills", "--client", "antigravity",
+           "--state", str(state), "--verify-switch", hashlib.sha256(target).hexdigest()]
+    try:
+        child = subprocess.run(cmd, capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"verification timed out: {script}") from exc
     if child.returncode or json.loads(child.stdout)["status"] != "checked":
-        raise ValueError(f"new process could not verify {state}: {child.stdout[:500]!r}")
+        raise ValueError(f"new process could not verify {script}: {(child.stdout or child.stderr)[:500]!r}")
+
+
+def verify_switch_child(args, state, config, raw, original, saved, base):
+    if (args.apply or not saved or saved["status"] != "switching" or saved["target"].encode() != original
+            or hashlib.sha256(original).hexdigest() != args.verify_switch):
+        raise ValueError(f"invalid verification request: {state}")
+    candidate = saved["candidate"]
+    packages = candidate["packages"]
+    if sync_script(packages["plugin-sync"]) != Path(__file__).resolve():
+        raise ValueError("wrong verification executable")
+    verify_packages(packages, base)
+    current = json_object(original)
+    users = {"entries":[e for e in current["entries"] if e not in candidate["entries"]]}
+    switch_entries(current, candidate["entries"], packages, packages, user_skills(users, config, packages))
+    if read_optional(state) != raw or read_optional(config) != original:
+        raise ValueError("inputs changed during new process verification")
+    print(json.dumps({"status":"checked"}))
+    return 0
 
 
 def switch_command(args, state, config, raw, original, saved, base):
@@ -1143,6 +1279,11 @@ def switch_command(args, state, config, raw, original, saved, base):
         candidates = release_candidates(to_release, Path(args.bundle), read_json(args.evidence), base)
         for name in to_release:
             candidate, files = candidates[name]
+            for previous in saved.get("releaseHistory", {}).get(name, {}).values():
+                release_update(previous, candidate)
+            for previous in saved.get("retired", {}).values():
+                if previous["snapshot"]["packageName"] == name:
+                    release_update(previous, candidate)
             new[name] = release_update(old[name], candidate)
             if new[name] != old[name]:
                 root = check_path(Path(candidate["path"]))
@@ -1160,11 +1301,14 @@ def switch_command(args, state, config, raw, original, saved, base):
     if changed and args.apply:
         target_raw = original if target == current else json_bytes(target)
         retired = dict(saved.get("retired", {}))
+        history = saved.get("releaseHistory", {})
         for name in changed:
             if "snapshot" in old[name]:
+                history.setdefault(name, {})[old[name]["version"]] = {
+                    k:old[name][k] for k in ("source","path","version","files","modes")}
                 retired[old[name]["path"]] = old[name]
             retired.pop(new[name]["path"], None)
-        record = dict(saved, packages=new, entries=owned, retired=retired,
+        record = dict(saved, packages=new, entries=owned, retired=retired, releaseHistory=history,
                       configSha256=hashlib.sha256(target_raw).hexdigest())
         final = with_record(json_object(raw), config, record)
 
@@ -1172,26 +1316,14 @@ def switch_command(args, state, config, raw, original, saved, base):
             verify_packages(packages, base)
             merge_skills({}, packages, user_skills(users, config, packages))
 
-        created = []
-        try:
-            for name, files in installs.items():
-                root = Path(new[name]["path"])
-                if install_private(root, files, new[name]["modes"]):
-                    created.append((root, files))
-            verify_active(new)
-            switch_transaction(state, config, raw, original, final, target_raw,
-                               lambda: verify_active(checked), lambda: verify_active(new),
-                               after_commit=(lambda: fresh_check(state)) if "plugin-sync" in changed else None,
-                               check_restored=lambda: verify_active(old))
-        except Exception:
-            if read_optional(state) == raw and read_optional(config) == original:
-                try:
-                    verify_active(old)
-                except Exception as recovery:
-                    raise ValueError(f"not restored: {recovery}; retain evidence at {state}") from recovery
-                for root, files in reversed(created):
-                    remove_known_files(root, files)
-            raise
+        pending = [(Path(new[k]["path"]), files, new[k]["modes"]) for k, files in installs.items()]
+        verify_child = None
+        if "plugin-sync" in changed:
+            verify_child = lambda: fresh_check(state, new["plugin-sync"], target_raw)
+        switch_transaction(state, config, raw, original, final, target_raw,
+                           lambda: verify_active(checked), lambda: verify_active(new),
+                           before_commit=verify_child, check_restored=lambda: verify_active(old),
+                           installs=pending, base=base)
         status = "applied"
     print(json.dumps({"status":status, "client":args.client, "config":str(config), "changed":changed,
                       "add":[e["path"] for e in owned if e not in saved["entries"]],
@@ -1223,33 +1355,52 @@ def cleanup_release(args, base, state, config, raw, original, saved):
     if not old or "snapshot" not in old or "approved" in old:
         raise ValueError(f"not a retired managed release: {root}")
     snap = old["snapshot"]
-    proof = read_json(args.unused_proof)
+    proof = dict(read_json(args.unused_proof))
     if (old["path"] != str(root) or root != base / snap["packageName"] / snap["sha256"]
             or proof.get("path") != str(root) or proof.get("sha256") != snap["sha256"]
             or proof.get("approved") is not True or proof.get("unused") is not True
             or proof.get("configSha256") != hashlib.sha256(original).hexdigest()):
         raise ValueError(f"missing or stale cleanup approval: {root}")
     records = json_object(raw)
-    for client in records["skills"].values():
-        for entry in client.values():
-            if entry.get("status") != "verified" or any(
-                    Path(p["path"]).is_relative_to(root) for p in entry["packages"].values()):
-                raise ValueError(f"still in use or unknown: {root}")
-    for entry in json_object(original)["entries"]:
-        path = (config.parent / Path(entry["path"]).expanduser()).resolve()
-        if path.is_relative_to(root) or root.is_relative_to(path):
-            raise ValueError(f"user entry references {root}")
+    assert_unused(root, records, config, original)
     files = package_files(root)
     verify_packages({snap["packageName"]:old}, base)
     if hashes(files) != old["files"] or read_optional(state) != raw or read_optional(config) != original:
         raise ValueError(f"cleanup inputs changed: {root}")
     if args.apply:
+        if read_json(args.unused_proof) != proof or read_optional(state) != raw or read_optional(config) != original:
+            raise ValueError(f"cleanup approval or references changed: {root}")
+        assert_unused(root, records, config, original)
         remove_known_files(root, files)
+        if root.exists() or read_optional(config) != original:
+            raise ValueError(f"cleanup incomplete or configuration changed: {root}")
         retired = dict(saved["retired"])
         del retired[str(root)]
-        replace_bytes(state, raw, with_record(records, config, dict(saved, retired=retired)))
+        final = with_record(records, config, dict(saved, retired=retired))
+        replace_bytes(state, raw, final)
+        if read_optional(state) != final or read_optional(config) != original or root.exists():
+            raise ValueError(f"cleanup readback failed: {root}, {state}, {config}")
     print(json.dumps({"status":"applied" if args.apply else "planned", "cleanup":str(root)}))
     return 0
+
+
+@contextmanager
+def skills_lock():
+    # The OS releases this lock on process exit. Keep a single stable file across retries.
+    path = check_path(Path.home() / ".gemini/plugin-sync/skills.lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError(f"cannot acquire exclusive skills lock: {path}: {exc}") from exc
+        yield
 
 
 def skills_command(args):
@@ -1262,6 +1413,8 @@ def skills_command(args):
         raise ValueError("invalid state path")
     old_state, old_config = read_optional(state), read_optional(config)
     saved = client_record(json_object(old_state), config)
+    if args.verify_switch:
+        return verify_switch_child(args, state, config, old_state, old_config, saved, base)
     if saved and saved["status"] == "switching":
         return interrupted_switch(args, state, config, old_state, saved, base)
     if saved and saved["status"] == "verified":
@@ -1364,6 +1517,7 @@ def main(argv=None):
     skills.add_argument("--cleanup")
     skills.add_argument("--unused-proof")
     skills.add_argument("--apply", action="store_true")
+    skills.add_argument("--verify-switch", help=argparse.SUPPRESS)
     prepare = commands.add_parser("prepare")
     for name in ("bundle", "delivery-dir", "plugin", "expected-sha256", "evidence", "output"):
         prepare.add_argument("--" + name, required=True)
@@ -1382,6 +1536,9 @@ def main(argv=None):
     staging = None
     try:
         if args.action == "skills":
+            if args.apply:
+                with skills_lock():
+                    return skills_command(args)
             return skills_command(args)
         if args.action == "prepare":
             evidence = read_json(args.evidence)
@@ -1444,7 +1601,7 @@ def main(argv=None):
             atomic_json(path, state, original)
             print(json.dumps(state, ensure_ascii=False))
         return 0
-    except (SwitchError, ValueError, KeyError, OSError, TypeError, AttributeError, zipfile.BadZipFile, tarfile.TarError) as error:
+    except (SwitchError, ValueError, KeyError, OSError, TypeError, AttributeError, SyntaxError, zipfile.BadZipFile, tarfile.TarError) as error:
         details = {}
         if args.action == "skills":
             details = {"config": str(Path.home() / ".gemini/config/skills.json"), "state": args.state,
