@@ -1131,7 +1131,13 @@ def check_switch_journal(journal, state):
         raise ValueError(f"cannot prove switch ownership: journal changed at {state}")
 
 
-def rollback_switch(state, config, active, journal, check_old, *, base=None):
+def confirm_record_writable(state, raw):
+    replace_bytes(state, raw, raw)
+    if read_optional(state) != raw:
+        raise ValueError(f"record changed during write check: {state}")
+
+
+def rollback_switch(state, config, active, journal, check_old, *, base=None, restarting=False):
     try:
         check_switch_journal(journal, state)
         raw = journal["priorState"].encode()
@@ -1147,9 +1153,11 @@ def rollback_switch(state, config, active, journal, check_old, *, base=None):
         if read_optional(state) != active:
             raise ValueError(f"concurrent record change: {state}")
         current = read_optional(config)
+        if current != original and (current != target or file_identity(config) != journal["publishedId"]):
+            raise ValueError(f"cannot prove ownership: {config}")
+        if restarting:
+            confirm_record_writable(state, active)
         if current != original:
-            if current != target or file_identity(config) != journal["publishedId"]:
-                raise ValueError(f"cannot prove ownership: {config}")
             replace_bytes(config, target, original, expected_id=journal["publishedId"])
         if read_optional(config) != original:
             raise ValueError(f"configuration recovery failed: {config}")
@@ -1293,7 +1301,7 @@ def interrupted_switch(args, state, config, raw, journal, base):
             current = json_object(journal["original"].encode())
             users = {"entries":[e for e in current["entries"] if e not in prior["entries"]]}
             switch_entries(current, prior["entries"], packages, packages, user_skills(users, config, packages))
-        rollback_switch(state, config, raw, journal, check_prior, base=base)
+        rollback_switch(state, config, raw, journal, check_prior, base=base, restarting=True)
     print(json.dumps({"status": "restored" if args.apply else "pending", "phase": "switching",
                       "reason": "interrupted switch", "state": str(state), "config": str(config)}))
     return 0 if args.apply else 1
@@ -1396,7 +1404,8 @@ def switch_command(args, state, config, raw, original, saved, base):
             if "snapshot" in old[name]:
                 history.setdefault(name, {})[old[name]["version"]] = {
                     k:old[name][k] for k in ("source","path","version","files","modes")}
-                retired[old[name]["path"]] = old[name]
+                root = check_path(Path(old[name]["path"]))
+                retired[str(root)] = dict(old[name], retiredIdentity=file_identity(root))
             retired.pop(new[name]["path"], None)
         record = dict(saved, packages=new, entries=owned, retired=retired, releaseHistory=history,
                       configSha256=hashlib.sha256(target_raw).hexdigest())
@@ -1424,23 +1433,36 @@ def switch_command(args, state, config, raw, original, saved, base):
 
 
 def remove_known_files(root, files, identity):
-    def check_directory():
-        if file_identity(check_path(root)) != identity:
-            raise ValueError(f"directory changed; retained {root}")
+    identities = {root:identity}
+    folders = {root}
+    for relative in files:
+        target = root / relative
+        folders.update(p for p in target.parents if p.is_relative_to(root))
+        for path in (target, *target.parents):
+            if path in identities:
+                break
+            identities[path] = file_identity(check_path(path))
+
+    def check_member(path):
+        check_path(path)
+        for member in (path, *path.parents):
+            if file_identity(member) != identities[member]:
+                raise ValueError(f"package member changed; retained {member}")
+            if member == root:
+                break
 
     if package_files(root) != files:
         raise ValueError(f"content changed; retained {root}")
-    check_directory()
-    folders = {root}
+    check_member(root)
     for relative, content in files.items():
         target = root / relative
+        check_member(target)
         if target.read_bytes() != content:
             raise ValueError(f"cleanup blocked: {target}")
-        check_directory()
+        check_member(target)
         target.unlink()
-        folders.update(p for p in target.parents if p.is_relative_to(root))
     for folder in sorted(folders, key=lambda p: len(p.parts), reverse=True):
-        check_directory()
+        check_member(folder)
         folder.rmdir()
 
 
@@ -1460,15 +1482,22 @@ def cleanup_release(args, base, state, config, raw, original, saved):
         raise ValueError(f"missing or stale cleanup approval: {root}")
     records = json_object(raw)
     assert_unused(root, records, config, original)
-    identity = file_identity(root)
+    identity = old.get("retiredIdentity")
+    if identity != file_identity(root):
+        raise ValueError(f"missing or changed retired directory identity: {root}")
     files = package_files(root)
     verify_packages({snap["packageName"]:old}, base)
-    if hashes(files) != old["files"] or read_optional(state) != raw or read_optional(config) != original:
+    if (hashes(files) != old["files"] or file_identity(root) != identity
+            or read_optional(state) != raw or read_optional(config) != original):
         raise ValueError(f"cleanup inputs changed: {root}")
     if args.apply:
         if read_json(args.unused_proof) != proof or read_optional(state) != raw or read_optional(config) != original:
             raise ValueError(f"cleanup approval or references changed: {root}")
         assert_unused(root, records, config, original)
+        confirm_record_writable(state, raw)
+        if (read_json(args.unused_proof) != proof or read_optional(state) != raw
+                or read_optional(config) != original):
+            raise ValueError(f"cleanup approval or references changed: {root}")
         remove_known_files(root, files, identity)
         if root.exists() or read_optional(config) != original:
             raise ValueError(f"cleanup incomplete or configuration changed: {root}")

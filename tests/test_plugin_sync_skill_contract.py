@@ -712,7 +712,7 @@ def test_mixed_command_preserves_unselected_and_rejects_lost_ownership(monkeypat
                        "development_packages":lambda *args:dict(old), "read_json":lambda _: {},
                        "verify_packages":lambda pkg,*a:dict(pkg), "user_skills":lambda *_:set(),
                        "release_candidates":lambda *a:{"p1":(new,{})},
-                       "install_private":lambda *a:False}.items():
+                       "install_private":lambda *a:False, "file_identity":lambda p:[4,5]}.items():
         monkeypatch.setitem(env,key,value)
     args = ["skills","--client","antigravity","--state",str(state),"--select","p1=release",
             "--bundle","approved.tar","--evidence","approved.json"]
@@ -724,6 +724,8 @@ def test_mixed_command_preserves_unselected_and_rejects_lost_ownership(monkeypat
     assert recorded["packages"] == {**old, "p1":new}
     assert json.loads(data[config])["entries"][2:] == owned[2:]
     assert main(["skills","--client","antigravity","--state",str(state),"--select","p1=dev","--apply"]) == 0
+    retired = env["client_record"](json.loads(data[state]),config)["retired"]
+    assert retired[new["path"]]["retiredIdentity"] == [4,5]
     capsys.readouterr()
     new["files"] = {"resource":"different"}
     before = dict(data)
@@ -736,7 +738,7 @@ def test_mixed_command_preserves_unselected_and_rejects_lost_ownership(monkeypat
     assert data == before
 
 
-@pytest.mark.parametrize("condition", ["user", "active", "unapproved", "changed", "other-client", "stale", "record-read", "config-read", "not-deleted", "ok"])
+@pytest.mark.parametrize("condition", ["user", "active", "unapproved", "changed", "other-client", "stale", "record-read", "config-read", "not-deleted", "swapped", "missing-id", "busy", "preflight-read", "ok"])
 def test_cleanup_only_unused_retired_release(monkeypatch, condition):
     api = skill_api()
     cleanup = api["cleanup_release"]
@@ -748,6 +750,8 @@ def test_cleanup_only_unused_retired_release(monkeypatch, condition):
     files = {"resource": b"approved"}
     pkg = {"path":str(root), "source":"refs/tags/v1", "files":api["hashes"](files),
            "snapshot":{"sha256":"a"*64,"packageName":"x"}}
+    if condition != "missing-id":
+        pkg["retiredIdentity"] = [1,2]
     saved = {"status":"verified","packages":{"x":pkg} if condition=="active" else {},
              "retired":{str(root):pkg}}
     old = {"skills":{"other":{"elsewhere":{"packages":{"x":pkg}}}}} if condition=="other-client" else {}
@@ -759,7 +763,15 @@ def test_cleanup_only_unused_retired_release(monkeypatch, condition):
              "configSha256":hashlib.sha256(cfg).hexdigest()}
     data = {state:raw, config:cfg}
     removed = []
+    identity = [1,2]
+    writes = []
     def store(p, old, new):
+        writes.append(p)
+        if condition == "busy":
+            raise ValueError("record busy")
+        if condition == "preflight-read" and old == new:
+            data[p] = b'{"other":"modified"}'
+            return
         data[p] = old if condition == "record-read" else new
         if condition == "config-read":
             data[config] = b"changed"
@@ -769,11 +781,24 @@ def test_cleanup_only_unused_retired_release(monkeypatch, condition):
         if condition=="changed":
             raise ValueError("changed")
     for k,v in {"read_optional":data.get,"read_json":lambda _:proof,"verify_packages":verify,
-                "file_identity":lambda p:[1,2],"package_files":lambda _:files,
+                "file_identity":lambda p:identity.copy(),"package_files":lambda _:files,
                 "remove_known_files":lambda p,_,identity:removed.append((p,identity)),
                 "replace_bytes":store}.items():
         monkeypatch.setitem(cleanup.__globals__,k,v)
     monkeypatch.setattr(Path,"exists",lambda p: condition=="not-deleted" if p==root else False)
+    if condition in ("missing-id","swapped","busy"):
+        args.apply = False
+        if condition == "missing-id":
+            with pytest.raises(ValueError):
+                cleanup(args,base,state,config,raw,cfg,saved)
+        else:
+            assert cleanup(args,base,state,config,raw,cfg,saved)==0
+        assert not writes and not removed
+        if condition == "swapped":
+            identity[1] = 3
+            with pytest.raises(ValueError):
+                cleanup(args,base,state,config,raw,cfg,saved)
+        args.apply = True
     if condition=="ok":
         assert cleanup(args,base,state,config,raw,cfg,saved)==0
         assert removed==[(root,[1,2])]
@@ -1361,3 +1386,72 @@ def test_legacy_lock_is_preserved_without_writing(monkeypatch):
     monkeypatch.setattr(Path, "unlink", lambda path:pytest.fail("unexpected lock removal"))
     with pytest.raises(ValueError,match="legacy lock"):
         fn(state,{"new":True})
+
+@pytest.mark.parametrize("swap", ["file","subdirectory","link","junction","empty-folder"])
+def test_cleanup_protects_replaced_members_under_unchanged_root(monkeypatch,swap):
+    fn = skill_api()["remove_known_files"]
+    root = Path.cwd() / "release"
+    nested = root / "a" / "b"
+    target = nested / "second"
+    files = {"first":b"1", "a/b/second":b"2"}
+    ids = {root:[1,1], root/"first":[1,2], root/"a":[1,3], nested:[1,4], target:[1,5]}
+    links = set()
+    removed = []
+    def remove(path):
+        removed.append(path)
+        if path==root/"first":
+            if swap=="file":
+                ids[target]=[2,5]
+            if swap=="subdirectory":
+                ids[root/"a"]=[2,3]
+            if swap in ("link","junction"):
+                links.add(root/"a")
+        if path==target and swap=="empty-folder":
+            ids[nested]=[2,4]
+    monkeypatch.setitem(fn.__globals__,"file_identity",ids.__getitem__)
+    monkeypatch.setitem(fn.__globals__,"package_files",lambda path:files)
+    monkeypatch.setattr(Path,"is_symlink",lambda p:swap=="link" and p in links)
+    monkeypatch.setattr(Path,"is_junction",lambda p:swap=="junction" and p in links)
+    monkeypatch.setattr(Path,"read_bytes",lambda p:files[p.relative_to(root).as_posix()])
+    monkeypatch.setattr(Path,"unlink",remove)
+    monkeypatch.setattr(Path,"rmdir",remove)
+    with pytest.raises(ValueError,match="changed|redirected"):
+        fn(root,files,ids[root])
+    assert removed==[root/"first"]+([target] if swap=="empty-folder" else [])
+
+
+@pytest.mark.parametrize("busy_at", ["replace", "readback"])
+def test_interrupted_recovery_checks_record_before_configuration(isolated_skill_command, capsys, busy_at):
+    _, env, data, writes, state, cfg, _ = isolated_skill_command
+    prior = {"status":"verified","packages":{},"entries":[]}
+    raw = env["with_record"]({"operations":{"saved":True}},cfg,prior)
+    original, target = b'{"entries":[]}',b'{"entries":[{"path":"target"}]}'
+    data.update({state:raw,cfg:original})
+    def stop():
+        raise KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        env["switch_transaction"](state,cfg,raw,original,raw,target,lambda:None,stop)
+    before = dict(data)
+    writes.clear()
+    replace = env["replace_bytes"]
+    def busy(path,old,new,**kw):
+        if path==state:
+            if busy_at=="readback":
+                data[state] = b'{"other":"modified"}'
+                return
+            raise OSError("record busy")
+        replace(path,old,new,**kw)
+    env.update(replace_bytes=busy,verify_packages=lambda *a:None)
+    args = ["skills","--client","antigravity","--state",str(state)]
+    assert env["main"](args)==1 and json.loads(capsys.readouterr().out)["status"]=="pending"
+    assert not writes
+    assert env["main"](args+["--apply"])==1
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert not writes and data[cfg]==target
+    if busy_at=="readback":
+        assert "record changed" in error and data[state]==b'{"other":"modified"}'
+        return
+    assert "record busy" in error and data==before
+    env["replace_bytes"]=replace
+    assert env["main"](args+["--apply"])==0
+    assert data=={state:raw,cfg:original}
