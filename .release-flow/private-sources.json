@@ -94,6 +94,23 @@
           ],
           "before": false,
           "after": true
+        },
+        {
+          "path": "skills/engineering/improve-codebase-architecture/SKILL.md",
+          "field": [
+            "disable-model-invocation"
+          ],
+          "before": true,
+          "after": false
+        },
+        {
+          "path": "skills/engineering/improve-codebase-architecture/agents/openai.yaml",
+          "field": [
+            "policy",
+            "allow_implicit_invocation"
+          ],
+          "before": false,
+          "after": true
         }
       ],
       "category": "Developer Tools"

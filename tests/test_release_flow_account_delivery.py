@@ -170,6 +170,22 @@ def test_release_workflow_uploads_complete_packages_after_publication_without_ac
         assert forbidden not in text
 
 
+def test_private_invocation_adaptations_cover_only_approved_skills():
+    manifest = Path(__file__).resolve().parents[1] / ".release-flow/private-sources.json"
+    source, = json.loads(manifest.read_text(encoding="utf-8"))["sources"]
+    expected = []
+    for skill in ("grill-with-docs", "to-spec", "to-tickets", "improve-codebase-architecture"):
+        root = f"skills/engineering/{skill}"
+        assert f"./{root}" in source["skills"]
+        expected.extend([
+            {"path": f"{root}/SKILL.md", "field": ["disable-model-invocation"],
+             "before": True, "after": False},
+            {"path": f"{root}/agents/openai.yaml", "field": ["policy", "allow_implicit_invocation"],
+             "before": False, "after": True},
+        ])
+    assert source["adaptations"] == expected
+
+
 def test_private_projection_keeps_original_files_and_rejects_changed_inputs():
     module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "plugins/tool-lifecycle/private_sources.py"))
     import hashlib, zipfile
