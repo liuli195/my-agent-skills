@@ -1,4 +1,8 @@
+import json
 from pathlib import Path
+import runpy
+
+import pytest
 
 
 PLUGIN_SYNC_ROOT = Path(__file__).resolve().parents[1] / "plugins" / "plugin-sync" / "skills" / "plugin-sync"
@@ -150,3 +154,159 @@ def test_record_reconciles_only_exact_accepted_wrapper_differences(capsys):
         assert record(bad, {**readback, "files": {**readback["files"], path: sha(altered)}}) == (1, [])
     with __import__("pytest").raises(ValueError, match="already exists"):
         api["transition"](saved[0], plan)
+
+
+def skill_api():
+    return runpy.run_path(str(PLUGIN_SYNC_ROOT / "scripts/plugin_sync.py"))
+
+
+def test_global_skill_roots_follow_actual_packages():
+    api = skill_api()
+    root = Path.cwd() / "sample"
+    files = {"skills/" + n + "/SKILL.md": f"---\nname: {n.split('/')[-1]}\n---\nInfo".encode()
+             for n in ("a", "b", "nested/c")}
+    result = api["skill_roots"](root, files, "./skills")
+    assert result == {str(root / "skills"): ["a", "b"], str(root / "skills/nested"): ["c"]}
+    files["skills/other/a/SKILL.md"] = files["skills/a/SKILL.md"]
+    with pytest.raises(ValueError, match="duplicate"):
+        api["skill_roots"](root, files, "./skills")
+
+
+def test_global_development_sources_follow_market_and_proof():
+    api = skill_api()
+    project = PLUGIN_SYNC_ROOT.parents[3]
+    market = json.loads((project / ".agents/plugins/marketplace.json").read_text())
+    roots = api["development_roots"](project, market)
+    assert len(roots) == 9
+    assert roots["plugin-sync"] == project / "plugins/plugin-sync"
+    assert roots["my-spec"] == project / ".local/dev-plugin-packages/my-spec"
+    market["plugins"][0]["source"]["path"] = "./plugins/other"
+    with pytest.raises(ValueError, match="source"):
+        api["development_roots"](project, market)
+
+
+def test_development_package_rejects_removed_or_changed_resources():
+    api = skill_api()
+    root = PLUGIN_SYNC_ROOT.parents[1]
+    files = api["package_files"](root)
+    package = api["package_record"](root, "plugin-sync", files)
+    assert package["roots"] == {str(root / "skills"): ["plugin-sync"]}
+    missing = dict(files)
+    del missing["skills/plugin-sync/references/check.md"]
+    with pytest.raises(ValueError, match="content"):
+        api["package_record"](root, "plugin-sync", missing, package["files"])
+
+
+def test_private_package_checks_original_files_and_authorized_adaptations():
+    api = skill_api()
+    name = "skills/group/example/SKILL.md"
+    data = {name: b"---\nname: example\n---\nbody", "LICENSE": b"license"}
+    upstream = dict(repository="owner/repo", version="1.0.0", archiveSha256="a"*64, commit="b"*40,
+                    adaptations=[], originalFiles=api["hashes"](data),
+                    license={"path": "LICENSE", "sha256": api["hashes"](data)["LICENSE"]})
+    config = dict(upstream, skills=["./skills/group/example"])
+    files = {**data, ".codex-plugin/plugin.json": b"{}"}
+    api["verify_private_files"](files, upstream, config)
+    for key in (name, "LICENSE"):
+        with pytest.raises(ValueError):
+            api["verify_private_files"]({**files, key: b"altered"}, upstream, config)
+    with pytest.raises(ValueError):
+        api["verify_private_files"](files, dict(upstream, repository="other/repo"), config)
+
+
+def test_global_entries_preserve_users_and_reject_takeover():
+    api = skill_api()
+    root = str(Path.cwd() / "roots")
+    package = {"roots": {root: ["a", "b"]}}
+    user = {"path": "mine", "custom": 1}
+    cfg = {"other": True, "entries": [user]}
+    result = api["merge_skills"](cfg, {"one": package}, set())
+    assert result == {"other": True, "entries": [user, {"path": root}]}
+    assert cfg["entries"] == [user]
+    for config, sources, occupied in [(result, {"one": package}, set()),
+                                     (cfg, {"one": package}, {"a"}),
+                                     (cfg, {"one": package, "two": package}, set())]:
+        with pytest.raises(ValueError):
+            api["merge_skills"](config, sources, occupied)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("failure", ["", "record", "readback", "interrupt"])
+def test_first_enable_transaction(monkeypatch, existing, failure):
+    state, config = Path("record"), Path("config")
+    data = {state: b'{"plugins":{"saved":true}}'}
+    if existing:
+        data[config] = b'{"entries":[],"custom":1}'
+    before = dict(data)
+    writes = []
+    def replace(path, original, target):
+        assert data.get(path) == original
+        if len(writes) == 2 and failure == "record":
+            writes.append("fault")
+            raise OSError("record")
+        if len(writes) == 2 and failure == "interrupt":
+            raise KeyboardInterrupt()
+        writes.append(path)
+        if target is None:
+            data.pop(path, None)
+        else:
+            data[path] = target
+    def read(path):
+        if len(writes) == 3 and failure == "readback" and path == config:
+            writes.append("fault")
+            return b"{}"
+        return data.get(path)
+    def run():
+        sync = skill_api()["enable_skills"]
+        monkeypatch.setitem(sync.__globals__, "replace_bytes", replace)
+        monkeypatch.setitem(sync.__globals__, "read_optional", read)
+        return sync(state, config, {"a": {"roots": {"root": ["example"]}}}, set(), True, lambda: None)
+    if failure in ("record", "readback"):
+        with pytest.raises((ValueError, OSError)):
+            run()
+        assert data == before
+        return
+    if failure == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        writes.append("restart")
+    assert run() == "applied"
+    assert json.loads(data[config])["entries"] == [{"path":"root"}]
+    assert json.loads(data[state])["plugins"]["saved"]
+    assert writes.count(config) == 1
+    count = len(writes)
+    assert run() == "unchanged"
+    assert len(writes) == count
+
+
+def test_first_enable_cli_blocks_missing_release_evidence(capsys, monkeypatch):
+    main = skill_api()["main"]
+    monkeypatch.setitem(main.__globals__, "development_packages", lambda: {})
+    monkeypatch.setitem(main.__globals__, "read_optional", lambda path: None)
+    assert main(["skills", "--client", "antigravity", "--state", str(Path.cwd() / "test-record.json")]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "blocked" and "bundle" in result["error"]
+
+
+def test_failed_first_enable_retracts_only_new_private_package(monkeypatch):
+    api = skill_api()
+    root = Path.cwd() / "owned"
+    files = {"LICENSE": b"license"}
+    events = []
+    def fail():
+        raise OSError("write failed")
+    method = api["apply_first_enable"]
+    monkeypatch.setitem(method.__globals__, "install_private", lambda *args: True)
+    monkeypatch.setitem(method.__globals__, "package_files", lambda path: files)
+    monkeypatch.setitem(method.__globals__, "read_optional", lambda path: None)
+    monkeypatch.setattr(Path, "unlink", lambda path: events.append(path))
+    monkeypatch.setattr(Path, "read_bytes", lambda path: b"license")
+    monkeypatch.setattr(Path, "rmdir", lambda path: events.append(path))
+    with pytest.raises(OSError):
+        method(root, files, Path("state"), Path("config"), None, None, fail)
+    assert events == [root / "LICENSE", root]
+    events.clear()
+    monkeypatch.setitem(method.__globals__, "install_private", lambda *args: False)
+    with pytest.raises(OSError):
+        method(root, files, Path("state"), Path("config"), None, None, fail)
+    assert not events
