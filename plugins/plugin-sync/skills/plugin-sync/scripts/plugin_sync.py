@@ -678,7 +678,7 @@ def read_private_bundle(bundle, evidence, approved, base):
     return private_record(files, snapshot, evidence["release"], approved, base), files
 
 
-def archive_files(items, snapshot, deadline):
+def archive_files(items, snapshot, deadline, *, tag=None):
     import io
     modes = {}
     artifact = snapshot["artifact"]
@@ -691,6 +691,7 @@ def archive_files(items, snapshot, deadline):
         raise ValueError(f"archive mismatch: {artifact}")
     files = {k[len(stem)+1:]: v[0] for k, v in items.items() if k.startswith(stem + "/")}
     safe_files(hashes(files))
+    expected = check_tag_inputs(tag[0], snapshot, tag[1], files) if tag else None
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
         if (len(files) != len(archive.namelist()) or set(files) != set(archive.namelist())
                 or len({k.casefold() for k in files}) != len(files)):
@@ -699,8 +700,13 @@ def archive_files(items, snapshot, deadline):
             remaining_timeout(120, deadline)
             info = archive.getinfo(key)
             executable = items[stem + "/" + key][1] & 0o111
-            if (info.file_size != len(data) or archive.read(key) != data
-                    or executable != ((info.external_attr >> 16) & 0o111)):
+            archived = (info.external_attr >> 16) & 0o111
+            if expected is not None:
+                if archived != expected.get(key, 0):
+                    raise ValueError(f"archive execution permissions differ from tag: {key}")
+                if executable != expected.get(key, 0):
+                    raise ValueError(f"expanded execution permissions differ from tag: {key}")
+            if info.file_size != len(data) or archive.read(key) != data or executable != archived:
                 raise ValueError(f"content or mode mismatch: {key}")
             if executable:
                 modes[key] = executable
@@ -775,7 +781,7 @@ def with_record(state, config, record):
     return json_bytes({**state, "skills": {**clients, "antigravity": {**entries, str(config): record}}})
 
 
-def enable_skills(state, config, packages, occupied, apply, verify, *, initial=None):
+def enable_skills(state, config, packages, occupied, apply, verify, *, initial=None, private_root=None, private_id=None):
     state_raw = read_optional(state)
     config_raw = read_optional(config)
     if initial is not None and (state_raw, config_raw) != initial:
@@ -818,14 +824,31 @@ def enable_skills(state, config, packages, occupied, apply, verify, *, initial=N
     record = {"packages": packages, "entries": planned["entries"][len(before.get("entries", [])):],
               "original": original.decode() if original is not None else None,
               "configSha256": hashlib.sha256(target).hexdigest()}
-    recovery = dict(record, priorState=prior_state.decode() if prior_state is not None else None)
-    pending = with_record(json_object(prior_state), config, dict(recovery, status="pending"))
-    written = with_record(json_object(prior_state), config, dict(recovery, status="written"))
-    final = with_record(saved, config, dict(record, status="verified"))
     resume = previous is not None and previous["status"] == "written"
+    if previous is not None:
+        private_id = previous.get("privateId")
+    config_id = file_identity(config) if config_raw is not None else None
+
+    def require_identity():
+        if private_root is not None and file_identity(private_root) != private_id:
+            raise ValueError(f"cannot prove ownership of private directory: {private_root}")
+        if config_id is not None and file_identity(config) != config_id:
+            raise ValueError(f"cannot prove ownership of configuration: {config}")
+
+    recovery = dict(record, priorState=prior_state.decode() if prior_state is not None else None,
+                    privateId=private_id)
+
+    def unfinished(status):
+        return with_record(json_object(prior_state), config, dict(recovery, configId=config_id, status=status))
+
+    pending = unfinished("pending")
+    written = unfinished("written")
+    final = with_record(saved, config, dict(record, status="verified"))
     if previous is not None and (state_raw != (written if resume else pending)
                                  or config_raw != (target if resume else original)):
         raise ValueError(f"{state}: cannot prove ownership of interrupted write to {config}")
+    if previous is not None or apply:
+        require_identity()
     if not apply:
         return "pending" if previous else "planned"
     if previous is None:
@@ -834,8 +857,15 @@ def enable_skills(state, config, packages, occupied, apply, verify, *, initial=N
     active = written if resume else pending
     try:
         if not resume:
-            replace_bytes(config, original, target)
+            def publishing(identity):
+                nonlocal config_id
+                require_identity()
+                config_id = identity
+
+            replace_bytes(config, original, target, before_publish=publishing)
             wrote_config = True
+            require_identity()
+            written = unfinished("written")
             replace_bytes(state, pending, written)
             active = written
         if read_optional(config) != target:
@@ -845,8 +875,10 @@ def enable_skills(state, config, packages, occupied, apply, verify, *, initial=N
         verify()
         if read_optional(config) != target:
             raise ValueError(f"{config}: configuration changed during verification")
+        require_identity()
         replace_bytes(state, written, final)
         active = final
+        require_identity()
         if read_optional(state) != final or read_optional(config) != target:
             raise ValueError(f"{state} or {config}: final readback differs from plan")
     except Exception as exc:
@@ -855,6 +887,7 @@ def enable_skills(state, config, packages, occupied, apply, verify, *, initial=N
         if wrote_config:
             if read_optional(config) != target:
                 raise ValueError(f"{config}: concurrent change; retained {state}") from exc
+            require_identity()
             replace_bytes(config, target, original)
             if read_optional(config) != original:
                 raise ValueError(f"{config}: original not restored; retained {state}") from exc
@@ -892,15 +925,23 @@ def install_private(root, files, modes=None, track=None):
 
 
 def apply_first_enable(root, files, state, config, old_state, old_config, apply):
-    created = install_private(root, files)
+    identity = file_identity(root) if root.exists() else None
+
+    def track(path, contents, staged_id):
+        nonlocal identity
+        identity = staged_id
+
+    created = install_private(root, files, track=track)
     try:
+        if identity is None or file_identity(root) != identity:
+            raise ValueError(f"cannot prove ownership of private directory: {root}")
         if read_optional(state) != old_state or read_optional(config) != old_config:
             raise ValueError("inputs changed after planning")
-        return apply()
+        return apply(private_id=identity)
     except Exception as exc:
         if created:
             if (read_optional(state) != old_state or read_optional(config) != old_config
-                    or package_files(root) != files):
+                    or package_files(root) != files or file_identity(root) != identity):
                 raise ValueError(f"recovery blocked; retained {root}: {exc}") from exc
             remove_known_files(root, files)
         raise
@@ -985,6 +1026,7 @@ def check_tag_inputs(record, snap, inputs, files):
     digest = hashlib.sha256(json.dumps(registered, sort_keys=True).encode())
     digest.update(inputs["plugins/tool-lifecycle/pack.py"][1])
     expected = {}
+    permissions = {}
     for raw in sorted(inputs):
         path = PurePosixPath(raw)
         if not any(path.is_relative_to(p) for p in paths):
@@ -994,14 +1036,19 @@ def check_tag_inputs(record, snap, inputs, files):
         mode, content = inputs[raw]
         digest.update(raw.encode() + b"\0" + str(mode).encode() + b"\0" + content + b"\0")
         if path.is_relative_to(paths[0]):
-            expected[path.relative_to(paths[0]).as_posix()] = content
+            key = path.relative_to(paths[0]).as_posix()
+            expected[key] = content
+            permissions[key] = mode & 0o111
     if digest.hexdigest() != snap["inputVersion"]:
         raise ValueError(f"{name}: release inputVersion mismatch")
     if record.get("releaseShape") == "npm":
         for key in (".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json"):
             expected.pop(key, None)
+            permissions.pop(key, None)
     if record.get("commandTool") or record.get("releaseShape") == "npm":
-        expected["python/management.py"] = inputs["plugins/tool-lifecycle/python/management.py"][1]
+        mode, content = inputs["plugins/tool-lifecycle/python/management.py"]
+        expected["python/management.py"] = content
+        permissions["python/management.py"] = mode & 0o111
     if files.keys() != expected.keys():
         raise ValueError(f"{name}: release inventory mismatch: {sorted(expected.keys() ^ files.keys())}")
     for key, content in expected.items():
@@ -1011,6 +1058,7 @@ def check_tag_inputs(record, snap, inputs, files):
                     raise ValueError(f"release manifest mismatch: {name}/{key}")
         elif files[key] != content:
             raise ValueError(f"{name}: release resource mismatch: {key}")
+    return {k:v for k,v in permissions.items() if v}
 
 
 def release_candidates(names, bundle, evidence, base):
@@ -1026,13 +1074,12 @@ def release_candidates(names, bundle, evidence, base):
         ref = snap["releaseRef"]
         if source_git("rev-parse", ref + "^{commit}") != snap["sourceCommit"]:
             raise ValueError(f"release tag mismatch: {ref}")
-        files, modes = archive_files(items, snap, deadline)
-        root = base / name / snap["sha256"]
-        record = package_record(root, name, files)
         if tagged is None:
             tagged = tagged_inputs(snap["sourceCommit"], names)
         registry, inputs = tagged
-        check_tag_inputs(registry[name], snap, inputs, files)
+        files, modes = archive_files(items, snap, deadline, tag=(registry[name], inputs))
+        root = base / name / snap["sha256"]
+        record = package_record(root, name, files)
         other = json.loads(files[".claude-plugin/plugin.json"])
         if other["name"] != name or other["version"] != snap["version"]:
             raise ValueError(f"release manifest mismatch: {name}")
@@ -1062,6 +1109,13 @@ def assert_unused(root, records, config, original):
 def rollback_switch(state, config, active, journal, check_old, *, base=None):
     try:
         raw = journal["priorState"].encode()
+        prior = client_record(json_object(raw), config)
+        current_state = json_object(active)
+        if (not prior or prior.get("status") != "verified" or journal.get("status") != "switching"
+                or client_record(current_state, config) != journal):
+            raise ValueError(f"cannot prove switch ownership: {state}")
+        # Account receipts and other clients can change while a switch is interrupted.
+        raw = with_record(current_state, config, prior)
         original, target = journal["original"].encode(), journal["target"].encode()
         check_old()
         if read_optional(state) != active:
@@ -1125,6 +1179,7 @@ def switch_transaction(state, config, raw, original, final, target, check_old, c
             install_private(root, files, modes, track)
         if base is not None:
             check_new()
+        check_old()
         if original != target:
             replace_bytes(config, original, target, before_publish=remember)
         else:
@@ -1134,6 +1189,7 @@ def switch_transaction(state, config, raw, original, final, target, check_old, c
         check_new()
         if before_commit:
             before_commit()
+        check_old()
         if read_optional(config) != target:
             raise ValueError(f"{config}: changed while checking new packages")
         replace_bytes(state, active, final)
@@ -1479,7 +1535,7 @@ def skills_command(args):
                 raise ValueError(f"development package changed during enable: {detail}")
 
     enable = partial(enable_skills, state, config, packages, occupied, verify=verify,
-                     initial=(old_state, old_config))
+                     initial=(old_state, old_config), private_root=root)
     if saved and saved["status"] == "verified":
         status = enable(apply=args.apply)
     else:
