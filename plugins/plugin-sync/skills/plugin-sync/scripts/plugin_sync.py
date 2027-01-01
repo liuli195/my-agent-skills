@@ -754,9 +754,11 @@ def with_record(state, config, record):
     return json_bytes({**state, "skills": {**clients, "antigravity": {**entries, str(config): record}}})
 
 
-def enable_skills(state, config, packages, occupied, apply, verify):
+def enable_skills(state, config, packages, occupied, apply, verify, *, initial=None):
     state_raw = read_optional(state)
     config_raw = read_optional(config)
+    if initial is not None and (state_raw, config_raw) != initial:
+        raise ValueError(f"{state} or {config}: inputs changed since initial read")
     saved = json_object(state_raw)
     previous = client_record(saved, config)
     if previous is not None and previous["packages"] != packages:
@@ -778,6 +780,8 @@ def enable_skills(state, config, packages, occupied, apply, verify):
         if merge_skills({"entries": []}, packages, occupied)["entries"] != owned:
             raise ValueError(f"{state}: managed entries differ from the package roots for {config}")
         verify()
+        if read_optional(state) != state_raw or read_optional(config) != config_raw:
+            raise ValueError(f"{state} or {config}: inputs changed during verification")
         return "unchanged" if apply else "checked"
 
     if previous is None:
@@ -833,11 +837,10 @@ def enable_skills(state, config, packages, occupied, apply, verify):
             replace_bytes(config, target, original)
             if read_optional(config) != original:
                 raise ValueError(f"{config}: original not restored; retained {state}") from exc
-        # An interrupted writer owns the earlier config. Never undo it on a failed retry.
-        restore = state_raw if resume else prior_state
-        if active != restore:
-            replace_bytes(state, active, restore)
-        if read_optional(state) != restore:
+        # Restore only this invocation's changes, including on a pending retry.
+        if active != state_raw:
+            replace_bytes(state, active, state_raw)
+        if read_optional(state) != state_raw:
             raise ValueError(f"{state}: record recovery failed") from exc
         raise
     return "applied"
@@ -948,7 +951,8 @@ def skills_command(args):
                 detail = file_difference(Path(latest["path"]), packages[key]["files"], latest["files"])
                 raise ValueError(f"development package changed during enable: {detail}")
 
-    enable = partial(enable_skills, state, config, packages, occupied, verify=verify)
+    enable = partial(enable_skills, state, config, packages, occupied, verify=verify,
+                     initial=(old_state, old_config))
     if saved and saved["status"] == "verified":
         status = enable(apply=args.apply)
     else:
@@ -956,8 +960,18 @@ def skills_command(args):
         if args.apply:
             status = apply_first_enable(root, files, state, config, old_state, old_config,
                                         partial(enable, apply=True))
+    details = {}
+    additions = [r for p in packages.values() for r in p["roots"]] if status == "planned" else []
+    if status == "pending":
+        phase = saved["status"]
+        if phase == "pending":
+            additions = [entry["path"] for entry in saved["entries"]]
+            reason = "interrupted before configuration write"
+        else:
+            reason = "configuration written; verification and final record outstanding"
+        details = {"phase": phase, "reason": reason, "state": str(state)}
     print(json.dumps({"status": status, "client": args.client, "config": str(config),
-                      "add": [r for p in packages.values() for r in p["roots"]] if status == "planned" else [],
+                      "add": additions, **details,
                       "packages": {k: {field: v[field] for field in ("source", "version", "path", "roots")}
                                    for k, v in packages.items()}, "sessionVerified": False}))
     return 1 if status == "pending" else 0

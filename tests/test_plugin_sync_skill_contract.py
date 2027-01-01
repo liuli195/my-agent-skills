@@ -415,3 +415,116 @@ def test_archive_and_installed_file_order_produce_identical_receipts():
     files = {"LICENSE": b"license", ".codex-plugin/plugin.json": b"{}"}
     inventory = api["hashes"]
     assert api["json_bytes"](inventory(files)) == api["json_bytes"](inventory(dict(reversed(files.items()))))
+
+
+@pytest.mark.parametrize("fault", ["same", "rejected", "record"])
+def test_failed_pending_retry_keeps_entry_snapshot(monkeypatch, fault):
+    state, config = Path("state"), Path("config")
+    data = {state: b'{"other":1}'}
+    writes = []
+    sync = skill_api()["enable_skills"]
+    def write(path, old, new):
+        assert data.get(path) == old
+        if path == config and not writes:
+            raise KeyboardInterrupt()
+        if path == config and new is not None and fault != "record":
+            if fault == "same":
+                data[path] = new
+            raise OSError("config rejected")
+        if path == state and new and b'"status": "written"' in new:
+            raise OSError("record rejected")
+        if new is None:
+            data.pop(path)
+        else:
+            data[path] = new
+
+    monkeypatch.setitem(sync.__globals__, "read_optional", data.get)
+    monkeypatch.setitem(sync.__globals__, "replace_bytes", write)
+    def run():
+        return sync(state, config, {"a": {"roots": {"root": ["example"]}}}, set(), True, lambda: None)
+    with pytest.raises(KeyboardInterrupt):
+        run()
+    pending = data[state]
+    writes.append("retry")
+    with pytest.raises(OSError, match="rejected"):
+        run()
+    assert data[state] == pending
+    if fault == "same":
+        assert json.loads(data[config])["entries"] == [{"path": "root"}]
+    else:
+        assert config not in data
+
+
+@pytest.fixture
+def isolated_skill_command(monkeypatch, capsys):
+    main = skill_api()["main"]
+    env = main.__globals__
+    project = PLUGIN_SYNC_ROOT.parents[3]
+    home = project / "fake-user"
+    state, config = home / "state.json", home / ".gemini/config/skills.json"
+    root = str(project / "skills")
+    package = {"path": str(project), "source": "refs/tags/v1", "version": "1.0.0",
+               "snapshot": {"sourceCommit": "commit"}, "roots": {root: ["example"]}}
+    approved = {"name": "private"}
+    data, writes = {}, []
+    monkeypatch.setattr(Path, "home", lambda: home)
+    def replace(path, old, new):
+        assert data.get(path) == old
+        writes.append(path)
+        data[path] = new
+    for key, value in {
+        "MAIN_PROJECT": project, "read_optional": data.get, "replace_bytes": replace,
+        "development_packages": lambda: {}, "package_files": lambda path: {},
+        "read_json": lambda path: {"sources": [approved]},
+        "read_private_bundle": lambda *args: (package, {}),
+        "source_git": lambda cmd, *_: "commit" if cmd == "rev-parse" else json.dumps({"sources": [approved]}),
+    }.items():
+        monkeypatch.setitem(env, key, value)
+
+    def run(apply=False):
+        args = ["skills", "--client", "antigravity", "--state", str(state),
+                "--bundle", "fixture.tar", "--evidence", "sample.json"]
+        code = main(args + (["--apply"] if apply else []))
+        return code, json.loads(capsys.readouterr().out)
+    return run, env, data, writes, state, config, root
+
+
+@pytest.mark.parametrize("phase", ["pending", "written"])
+def test_interrupted_check_reports_exact_remaining_work(isolated_skill_command, phase):
+    run, env, data, writes, state, config, root = isolated_skill_command
+    replace = env["replace_bytes"]
+    def interrupt(path, old, new):
+        replace(path, old, new)
+        if path == state and json.loads(new)["skills"]["antigravity"][str(config)]["status"] == phase:
+            raise KeyboardInterrupt()
+    env["replace_bytes"] = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        run(True)
+    before = dict(data)
+    code, report = run()
+    assert code == 1 and report["status"] == "pending"
+    assert report["phase"] == phase and report["reason"]
+    assert report["add"] == ([root] if phase == "pending" else [])
+    assert data == before
+    env["replace_bytes"] = replace
+    assert run(True)[1]["status"] == "applied"
+    assert writes.count(config) == 1
+
+
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("when", ["source", "verification"])
+def test_verified_recheck_stops_if_both_inputs_disappear(isolated_skill_command, apply, when):
+    run, env, data, writes, state, config, root = isolated_skill_command
+    assert run(True)[1]["status"] == "applied"
+    writes.clear()
+    calls = []
+    def inventory():
+        calls.append(1)
+        if len(calls) == (1 if when == "source" else 2):
+            data.clear()
+        return {}
+    env["development_packages"] = inventory
+    code, report = run(apply)
+    assert code == 1 and report["status"] == "blocked"
+    assert str(state) in report["error"] or str(config) in report["error"]
+    assert not data and not writes
