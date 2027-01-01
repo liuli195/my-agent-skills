@@ -242,7 +242,7 @@ def test_first_enable_transaction(monkeypatch, existing, failure):
         data[config] = b'{"entries":[],"custom":1}'
     before = dict(data)
     writes = []
-    def replace(path, original, target, before_publish=None):
+    def replace(path, original, target, before_publish=None, *, expected_id=None):
         if before_publish:
             before_publish([1,2])
         assert data.get(path) == original
@@ -352,7 +352,7 @@ def test_failed_write_never_retracts_competing_configuration(monkeypatch, same):
     state, config = Path("record"), Path("config")
     data, attempts = {}, []
 
-    def replace(path, original, target, before_publish=None):
+    def replace(path, original, target, before_publish=None, *, expected_id=None):
         if before_publish:
             before_publish([1,2])
         if path == config:
@@ -405,7 +405,7 @@ def test_configuration_changed_during_verification_is_preserved(monkeypatch):
     sync = skill_api()["enable_skills"]
     state, config = Path("record"), Path("config")
     data = {}
-    def replace(path, original, target, before_publish=None):
+    def replace(path, original, target, before_publish=None, *, expected_id=None):
         if before_publish:
             before_publish([1,2])
         assert data.get(path) == original
@@ -437,7 +437,7 @@ def test_failed_pending_retry_keeps_entry_snapshot(monkeypatch, fault):
     data = {state: b'{"other":1}'}
     writes = []
     sync = skill_api()["enable_skills"]
-    def write(path, old, new, before_publish=None):
+    def write(path, old, new, before_publish=None, *, expected_id=None):
         if before_publish:
             before_publish([1,2])
         assert data.get(path) == old
@@ -487,7 +487,7 @@ def isolated_skill_command(monkeypatch, capsys):
     approved = {"name": "private"}
     data, writes = {}, []
     monkeypatch.setattr(Path, "home", lambda: home)
-    def replace(path, old, new, before_publish=None):
+    def replace(path, old, new, before_publish=None, *, expected_id=None):
         if before_publish:
             before_publish([1,2])
         assert data.get(path) == old
@@ -613,7 +613,7 @@ def test_switch_transaction_checks_restored_packages_and_protects_edits(monkeypa
     raw = api["with_record"]({"existing":True}, config, {"status":"verified","packages":{}})
     data = {state:raw, config:old}
     checked = []
-    def replace(path, original, value, before_publish=None):
+    def replace(path, original, value, before_publish=None, *, expected_id=None):
         assert data[path] == original
         if path == state and fault == "record" and value == b'{"final":true}':
             raise OSError("record write failed")
@@ -699,7 +699,7 @@ def test_mixed_command_preserves_unselected_and_rejects_lost_ownership(monkeypat
     owned = env["merge_skills"]({}, old, set())["entries"]
     saved = {"status":"verified", "packages":old, "entries":owned, "original":None}
     data = {state:env["with_record"]({},config,saved), config:env["json_bytes"]({"entries":owned})}
-    def replace(path, original, new, before_publish=None):
+    def replace(path, original, new, before_publish=None, *, expected_id=None):
         assert data[path] == original
         if before_publish:
             before_publish([2,3])
@@ -786,7 +786,7 @@ def test_failed_fresh_check_preserves_recovery_record_if_old_resource_lost(monke
     switch = api["switch_transaction"]
     state, config = Path("state"), Path("config")
     data = {state:api["with_record"]({},config,{"status":"verified"}),config:b"{}"}
-    def replace(path, original, new, before_publish=None):
+    def replace(path, original, new, before_publish=None, *, expected_id=None):
         assert data[path] == original
         if before_publish:
             before_publish([1,2])
@@ -820,7 +820,7 @@ def test_self_switch_stays_pending_until_child_passes(monkeypatch):
     fn = api["switch_transaction"]
     state, cfg = Path("record"), Path("cfg")
     data = {state:b"{}", cfg:b"{}"}
-    def replace(path, old, value, before_publish=None):
+    def replace(path, old, value, before_publish=None, *, expected_id=None):
         if before_publish:
             before_publish([1,2])
         data[path] = value
@@ -976,7 +976,7 @@ def test_old_release_lost_before_publish_or_commit(monkeypatch, loss):
     state, cfg = Path("record"), Path("config")
     data = {state:api["with_record"]({},cfg,{"status":"verified"}),cfg:b"{}"}
     gone = False
-    def replace(path, old, value, before_publish=None):
+    def replace(path, old, value, before_publish=None, *, expected_id=None):
         if before_publish:
             before_publish([1,2])
         data[path] = value
@@ -1054,3 +1054,139 @@ def test_replaced_new_private_directory_is_not_retracted(monkeypatch):
     with pytest.raises(ValueError,match="retained"):
         fn(Path("package"),{},Path("state"),Path("config"),None,None,fail)
     assert not removed
+
+
+@pytest.mark.parametrize("failure", ["second-package", "publish"])
+def test_switch_journal_failure_uses_last_saved_batch(monkeypatch, failure):
+    api = skill_api()
+    fn = api["switch_transaction"]
+    state, cfg = Path("state"), Path("config")
+    base = Path.cwd() / "packages"
+    original = b'{"entries":[]}'
+    raw = api["with_record"]({"other":1}, cfg, {"status":"verified","packages":{}})
+    data = {state:raw, cfg:original}
+    installed = {}
+    files = {"resource":b"ok"}
+    roots = [base/name/("a"*64) for name in ("one","two")]
+    def install(root, content, modes, track):
+        track(root, content, [1,2])
+        installed[root] = content
+    def replace(path, old, new, before_publish=None, **kwargs):
+        assert data[path] == old
+        if before_publish:
+            before_publish([2,3])
+        if path == state and new != raw:
+            journal = api["client_record"](json.loads(new),cfg)
+            if (failure == "second-package" and len(journal["created"])==2) or journal["publishedId"]:
+                raise OSError("cannot save pending record")
+        data[path] = new
+    for k,v in {"read_optional":data.get, "replace_bytes":replace, "install_private":install,
+                "package_files":installed.__getitem__, "file_identity":lambda p:[1,2],
+                "remove_known_files":lambda p,f:installed.pop(p)}.items():
+        monkeypatch.setitem(fn.__globals__,k,v)
+    monkeypatch.setattr(Path,"exists",lambda p:p in installed)
+    with pytest.raises(ValueError,match="cannot save pending record.*restored and verified"):
+        fn(state,cfg,raw,original,b"{}",b'{"changed":true}',lambda:None,lambda:None,
+           base=base,installs=[(root,files,{}) for root in roots])
+    assert not installed and data == {state:raw,cfg:original}
+
+
+@pytest.mark.parametrize("apply", [False,True])
+def test_interrupted_switch_rejects_unknown_journal_fields(isolated_skill_command, apply, capsys):
+    run, env, data, writes, state, cfg, _ = isolated_skill_command
+    prior = env["with_record"]({},cfg,{"status":"verified","packages":{},"entries":[]})
+    journal = {"status":"switching","priorState":prior.decode(),"created":[],"publishedId":None,
+               "original":'{"entries":[]}',"target":"{}","unknown":"user edit"}
+    data[state] = env["with_record"]({"operations":{"receipt":"saved"}},cfg,journal)
+    data[cfg] = journal["original"].encode()
+    before = dict(data)
+    env["verify_packages"] = lambda *a:None
+    args = ["skills","--client","antigravity","--state",str(state)]
+    assert env["main"](args + (["--apply"] if apply else [])) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "blocked"
+    assert not writes and data == before
+
+
+def test_pending_retry_rebinds_restored_configuration_identity(monkeypatch):
+    api = skill_api()
+    fn = api["enable_skills"]
+    state, cfg = Path("state"), Path("config")
+    original = b'{"user":1}'
+    data = {state:b'{"other":1}',cfg:original}
+    ids = {cfg:[1,1]}
+    stage = "interrupt"
+    def replace(path, old, new, before_publish=None, **kwargs):
+        assert data[path] == old
+        if path == cfg:
+            if stage == "interrupt":
+                raise KeyboardInterrupt()
+            identity = [1,ids[cfg][1]+1]
+            if before_publish:
+                before_publish(identity)
+            ids[cfg] = identity
+        if path == state and stage == "reject" and b'"status": "written"' in new:
+            raise OSError("record rejected")
+        data[path] = new
+    for key,value in {"read_optional":data.get,"replace_bytes":replace,"file_identity":ids.__getitem__}.items():
+        monkeypatch.setitem(fn.__globals__,key,value)
+    def run():
+        return fn(state,cfg,{"a":{"roots":{"root":["a"]}}},set(),True,lambda:None)
+    with pytest.raises(KeyboardInterrupt):
+        run()
+    prior = json.loads(data[state])
+    stage = "reject"
+    with pytest.raises(OSError,match="record rejected"):
+        run()
+    assert data[cfg] == original and ids[cfg] == [1,3]
+    api["client_record"](prior,cfg)["configId"] = [1,3]
+    assert json.loads(data[state]) == prior
+    stage = "retry"
+    assert run() == "applied" and run() == "unchanged"
+
+
+@pytest.mark.parametrize("target", [None,b'{"existing":true}'])
+def test_rollback_rechecks_identity_immediately_before_mutation(monkeypatch,target):
+    import io
+    from contextlib import nullcontext
+    api = skill_api()
+    fn = api["replace_bytes"]
+    cfg = Path("cfg")
+    state = Path("record")
+    data = {} if target is None else {cfg:target}
+    identity = {cfg:[1,1]}
+    touched = []
+    temporary = io.BytesIO()
+    temporary.name = "temp"
+    def read(path):
+        if target is None:
+            identity[cfg] = [1,3]
+        return data[path]
+    def write(path,old,new,**kwargs):
+        if path == cfg and new == target:
+            return fn(path,old,new,**kwargs)
+        if path == cfg:
+            kwargs["before_publish"]([1,2])
+            identity[cfg] = [1,2]
+        if path == state and new and b'"status": "written"' in new:
+            raise OSError("registration failed")
+        data[path] = new
+    monkeypatch.setattr(Path,"mkdir",lambda *a,**kw:None)
+    monkeypatch.setattr(Path,"open",lambda *a,**kw:nullcontext())
+    monkeypatch.setattr(Path,"exists",lambda p:True)
+    monkeypatch.setattr(Path,"read_bytes",read)
+    monkeypatch.setattr(Path,"unlink",lambda p:touched.append(p))
+    monkeypatch.setattr(Path,"replace",lambda p,q:touched.append(q))
+    monkeypatch.setattr(temporary,"fileno",lambda:1)
+    monkeypatch.setattr(api["tempfile"],"NamedTemporaryFile",lambda **kw:temporary)
+    def reread(path):
+        # Simulate the same bytes arriving after the temporary file has been prepared.
+        if path == cfg and temporary.closed:
+            identity[cfg] = [1,3]
+        return data.get(path)
+    monkeypatch.setattr(api["os"],"fsync",lambda fd:None)
+    monkeypatch.setitem(fn.__globals__,"file_identity",lambda p:identity.get(p,[1,4]))
+    monkeypatch.setitem(fn.__globals__,"read_optional",reread)
+    monkeypatch.setitem(fn.__globals__,"replace_bytes",write)
+    with pytest.raises(ValueError, match="ownership"):
+        api["enable_skills"](state,cfg,{"a":{"roots":{"root":["a"]}}},set(),True,lambda:None)
+    assert cfg not in touched and identity[cfg] == [1,3]

@@ -430,7 +430,11 @@ def read_optional(path):
         return None
 
 
-def replace_bytes(path, original, target, before_publish=None):
+def replace_bytes(path, original, target, before_publish=None, *, expected_id=None):
+    def check_owner():
+        if expected_id is not None and file_identity(path) != expected_id:
+            raise ValueError(f"cannot prove ownership of configuration: {path}")
+
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_name(path.name + ".lock")
@@ -441,6 +445,7 @@ def replace_bytes(path, original, target, before_publish=None):
         if (path.read_bytes() if path.exists() else None) != original:
             raise ValueError(f"{path}: content changed before write; prepare again")
         if target is None:
+            check_owner()
             path.unlink()
             return
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".sync-", delete=False) as f:
@@ -456,6 +461,7 @@ def replace_bytes(path, original, target, before_publish=None):
             # Atomic create: do not replace a competing writer's new file.
             os.link(temporary, path)
         else:
+            check_owner()
             temporary.replace(path)
     finally:
         if temporary is not None and temporary.exists():
@@ -862,7 +868,7 @@ def enable_skills(state, config, packages, occupied, apply, verify, *, initial=N
                 require_identity()
                 config_id = identity
 
-            replace_bytes(config, original, target, before_publish=publishing)
+            replace_bytes(config, original, target, before_publish=publishing, expected_id=config_id)
             wrote_config = True
             require_identity()
             written = unfinished("written")
@@ -888,9 +894,14 @@ def enable_skills(state, config, packages, occupied, apply, verify, *, initial=N
             if read_optional(config) != target:
                 raise ValueError(f"{config}: concurrent change; retained {state}") from exc
             require_identity()
-            replace_bytes(config, target, original)
+            replace_bytes(config, target, original, before_publish=publishing, expected_id=config_id)
             if read_optional(config) != original:
                 raise ValueError(f"{config}: original not restored; retained {state}") from exc
+            if original is not None:
+                require_identity()
+                if previous is not None:
+                    # Restoring the original bytes published a new file. Rebind only this pending entry.
+                    state_raw = with_record(saved, config, dict(previous, configId=config_id))
         # Restore only this invocation's changes, including on a pending retry.
         if active != state_raw:
             replace_bytes(state, active, state_raw)
@@ -1124,7 +1135,7 @@ def rollback_switch(state, config, active, journal, check_old, *, base=None):
         if current != original:
             if current != target or file_identity(config) != journal["publishedId"]:
                 raise ValueError(f"cannot prove ownership: {config}")
-            replace_bytes(config, target, original)
+            replace_bytes(config, target, original, expected_id=journal["publishedId"])
         if read_optional(config) != original:
             raise ValueError(f"configuration recovery failed: {config}")
         check_old()
@@ -1163,16 +1174,17 @@ def switch_transaction(state, config, raw, original, final, target, check_old, c
         journal["candidate"] = client_record(json_object(final), config)
     active = None
 
-    def remember(identity):
-        nonlocal active
-        journal["publishedId"] = identity
-        pending = with_record(json_object(raw), config, journal)
+    def remember(identity, created=None):
+        nonlocal active, journal
+        candidate = dict(journal, publishedId=identity)
+        if created is not None:
+            candidate["created"] = [*journal["created"], created]
+        pending = with_record(json_object(raw), config, candidate)
         replace_bytes(state, raw if active is None else active, pending)
-        active = pending
+        active, journal = pending, candidate
 
     def track(root, files, identity):
-        journal["created"].append({"path":str(root), "identity":identity, "files":hashes(files)})
-        remember(None)
+        remember(None, {"path":str(root), "identity":identity, "files":hashes(files)})
 
     try:
         for root, files, modes in installs:
@@ -1251,6 +1263,10 @@ def verify_packages(packages, base, refresh=()):
 def interrupted_switch(args, state, config, raw, journal, base):
     if args.select or args.bundle or args.evidence or args.refresh or args.cleanup or args.unused_proof:
         raise ValueError(f"interrupted switch: recover {state} first without new selections")
+    required = {"status", "original", "target", "priorState", "created", "publishedId"}
+    if (set(journal) not in (required, required | {"candidate"})
+            or any(set(item) != {"path", "identity", "files"} for item in journal["created"])):
+        raise ValueError(f"cannot prove switch ownership: unexpected journal fields at {state}")
     prior = client_record(json_object(journal["priorState"].encode()), config)
     if not prior or prior["status"] != "verified":
         raise ValueError(f"missing recovery evidence for {config}")
