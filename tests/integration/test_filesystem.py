@@ -178,6 +178,9 @@ class TestWorkspace:
                 return capture.getvalue().strip()
 
             with patch.object(subprocess,"run",hosted), patch("urllib.request.urlopen",side_effect=lambda *a,**kw:raw.open("rb")):
+                if source != approved:
+                    check()  # Reject before creating a tag or packaging.
+                    pytest.fail("invalid private package version accepted")
                 if tag == "v2.9.10":
                     with patch.dict(artifact,expired=True), pytest.raises(ValueError,match="missing previous formal"):
                         check()  # The valid 2.9.8 archive cannot substitute for missing 2.9.9.
@@ -194,6 +197,10 @@ class TestWorkspace:
                             pytest.raises(ValueError,match="tag and commit disagree"):
                         check()
                     unrelated = original_archive
+                    # Prove the new archive can be used as the next baseline
+                    # without building and installing another identical package.
+                    assert check()
+                    return
                 artifact.pop("digest")
                 with pytest.raises(ValueError,match="missing previous artifact digest"):
                     check()
@@ -215,7 +222,7 @@ class TestWorkspace:
                 with pytest.raises(ValueError,match="evidence changed"):
                     private["main"]([*command,"--expected-check","0"*64])
                 assert not list(out.glob(name+"-*"))
-                private["main"](command if tag=="v2.9.9" else [*command,"--expected-check",pin])
+                private["main"]([*command,"--expected-check",pin])
             path = tmp_path/(tag+".tar")
             with tarfile.open(path,"w") as archive:
                 archive.add(out,arcname=".")
@@ -236,8 +243,15 @@ class TestWorkspace:
         root = Path(prior["path"])
         env["install_private"](root,files)
         runpy.run_path(str(PACK))["development_packages"](project)
-        own = env["development_packages"]()
+        development = env["development_packages"]
+        own = development()
         assert len(own) == 9
+        # Only the private installation changes. Reuse the verified development
+        # inventory during the switches, then re-read all nine from disk.
+        def unchanged_development(selected):
+            assert selected == set(own)
+            return own
+        monkeypatch.setitem(env, "development_packages", unchanged_development)
         packages = {**own,name:prior}
         owned = env["merge_skills"]({},packages,set())["entries"]
         state, config = tmp_path/"state.json", tmp_path/".gemini/config/skills.json"
@@ -272,6 +286,7 @@ class TestWorkspace:
         assert (base/name/digest/resource).read_bytes() == b"usable"
         with patch.dict(env,replace_bytes=lambda *a,**kw:pytest.fail("unexpected write")):
             assert main(args[:-2]+["--apply"]) == 0, capsys.readouterr().out
+        assert development() == own
 
     def test_apply_personal_roles_across_projects(self, tmp_path):
         bundle = tmp_path / "bundle"

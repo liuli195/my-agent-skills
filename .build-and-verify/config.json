@@ -216,7 +216,8 @@
           "tests/test_setup_worktree_script.py",
           ".agents/plugins/marketplace.json",
           ".claude-plugin/marketplace.json",
-          ".release-flow/projection.yaml"
+          ".release-flow/projection.yaml",
+          ".release-flow/private-sources.json"
         ],
         "paths": [
           "plugins/**",
@@ -235,7 +236,8 @@
           "tests/test_setup_worktree_script.py",
           ".agents/plugins/marketplace.json",
           ".claude-plugin/marketplace.json",
-          ".release-flow/projection.yaml"
+          ".release-flow/projection.yaml",
+          ".release-flow/private-sources.json"
         ],
         "pytestXdistWorkers": 2
       },
@@ -361,6 +363,7 @@
           "tests/support/npm_candidates.py",
           "tests/integration/conftest.py",
           "plugins/tool-lifecycle/pack.py",
+          "plugins/tool-lifecycle/private_sources.py",
           "plugins/tool-lifecycle/python/management.py"
         ],
         "paths": [
@@ -379,6 +382,7 @@
           "tests/support/npm_candidates.py",
           "tests/integration/conftest.py",
           "plugins/tool-lifecycle/pack.py",
+          "plugins/tool-lifecycle/private_sources.py",
           "plugins/tool-lifecycle/python/management.py"
         ],
         "pytestXdistWorkers": 2
