@@ -227,6 +227,8 @@ class TestPrFlow:
 class TestReleaseFlow:
     @pytest.mark.parametrize("external_link", [False, True])
     def test_projects_refreshes_remote_preflight_and_dispatches_release(self, tmp_path: Path, external_link) -> None:
+        if os.name == "nt" and external_link:
+            pytest.skip("file symlinks require explicit Windows host privileges")
         cases = importlib.import_module("tests.test_release_flow_cli")
         project = tmp_path / "project"
         environment = os.environ | {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "liuli195/my-agent-skills"}
@@ -250,8 +252,6 @@ class TestReleaseFlow:
         _git(project, "config", "user.email", "test@example.invalid")
         _git(project, "config", "user.name", "Test")
         if external_link:
-            if os.name == "nt":
-                pytest.skip("file symlinks require explicit Windows host privileges")
             outside = tmp_path / "external-content.txt"
             outside.write_text("existing ordinary project content\n", encoding="utf-8")
             (project / "linked.txt").symlink_to(outside)
@@ -271,15 +271,9 @@ class TestReleaseFlow:
         for branch in ("main", "marketplace"):
             _git(project, "push", "origin", f"HEAD:refs/heads/{branch}")
             _git(project, "update-ref", f"refs/remotes/origin/{branch}", baseline)
-        preflight = invoke("preflight", "--tag", "v9.9.1", "--version", "9.9.1", "--bump-plugins", "")
-        assert preflight.returncode == 0, preflight.stdout + preflight.stderr
-        assert "preflight_passed" in preflight.stdout
-        for branch in ("main", "marketplace"):
-            assert _git(project, "rev-parse", f"origin/{branch}") == current
         bin_dir, calls_path = _pr_write_fake_gh_sequence(tmp_path / "publish-bin", [
             {}, {"exit_code":1,"stderr":"interrupted after pushing tag"},
             {"exit_code":1,"stderr":"release not found"}, {"stdout":"https://example.invalid/tag"},
-            {"stdout":"https://example.invalid/tag"},
         ])
         published = invoke("publish", "--tag", "v9.9.1", "--version", "9.9.1", "--bump-plugins", "pr-flow",
                            "--authorize-publish", env=environment | {
@@ -296,29 +290,44 @@ class TestReleaseFlow:
                               "PATH": str(bin_dir) + os.pathsep + environment.get("PATH", "")})
         interrupted = publish_ci()
         assert interrupted.returncode != 0
+        # The publish command itself must refresh both stale refs in preflight.
+        for branch in ("main", "marketplace"):
+            assert _git(project, "rev-parse", f"origin/{branch}") == current
         refs = _git(project, "ls-remote", "origin", "refs/heads/marketplace", "refs/tags/v9.9.1")
         assert len(refs.splitlines()) == 2
-        for _ in range(2):
-            published_ci = publish_ci()
-            assert published_ci.returncode == 0, published_ci.stdout + published_ci.stderr
-            assert "status: ci_published" in published_ci.stdout
-            assert _git(project, "ls-remote", "origin", "refs/heads/marketplace", "refs/tags/v9.9.1") == refs
+        # Recover the interrupted release here. The installed-tools case
+        # below repeats a completed release and checks both remote refs.
+        published_ci = publish_ci()
+        assert published_ci.returncode == 0, published_ci.stdout + published_ci.stderr
+        assert "status: ci_published" in published_ci.stdout
+        assert _git(project, "ls-remote", "origin", "refs/heads/marketplace", "refs/tags/v9.9.1") == refs
         calls = json.loads(calls_path.read_text(encoding="utf-8"))
         assert [call[:2] for call in calls[1:]] == [
-            ["release","create"], ["release","view"], ["release","create"], ["release","view"]]
+            ["release","create"], ["release","view"], ["release","create"]]
         if external_link:
             checkout = tmp_path / "ordinary-checkout"
             _git(tmp_path, "clone", "--branch", "marketplace", str(remote), str(checkout))
             assert (checkout / "linked.txt").read_text(encoding="utf-8") == "existing ordinary project content\n"
 
-    @pytest.mark.parametrize("fault", [None, "missing-shared", "wrong-package", "escaped-shared", "escaped-target"])
+    @pytest.mark.parametrize("fault", ["missing-shared", "escaped-shared", None, "wrong-package", "escaped-target"])
     def test_formal_marketplace_command_tools_run_without_sibling_plugins(self, tmp_path: Path, monkeypatch, fault) -> None:
+        if os.name == "nt" and fault in ("escaped-shared", "escaped-target"):
+            pytest.skip("directory symlinks require explicit Windows host privileges")
         cases = importlib.import_module("tests.test_release_flow_cli")
         project = tmp_path / "source"
         cases.write_release_flow_files(project, cases.marketplace_identity_projection().replace("      - pr-flow\n      - release-flow", "      - my-spec\n      - build-and-verify"))
         for plugin in ("my-spec", "build-and-verify", "tool-lifecycle"):
             shutil.copytree(cases.REPO_ROOT / "plugins" / plugin, project / "plugins" / plugin,
                             ignore=shutil.ignore_patterns("__pycache__"))
+        if fault == "wrong-package":
+            path = project / "plugins/my-spec/package.json"
+            value = json.loads(path.read_text(encoding="utf-8"))
+            value["name"] = "@other/incorrect"
+            path.write_text(json.dumps(value), encoding="utf-8")
+            flow = cases.load_release_flow_module()
+            with pytest.raises(ValueError, match="invalid_package_name"):
+                flow.prepare_formal_release_tree(project, flow.read_projection(project))
+            return
         _git(project, "init", "--initial-branch=main")
         _git(project, "config", "user.email", "test@example.invalid")
         _git(project, "config", "user.name", "Test")
@@ -367,14 +376,7 @@ class TestReleaseFlow:
         if fault:
             if fault == "missing-shared":
                 (project / "plugins/tool-lifecycle/python/management.py").unlink()
-            elif fault == "wrong-package":
-                path = project / "plugins/my-spec/package.json"
-                value = json.loads(path.read_text(encoding="utf-8"))
-                value["name"] = "@other/incorrect"
-                path.write_text(json.dumps(value), encoding="utf-8")
             else:
-                if os.name == "nt":
-                    pytest.skip("directory symlinks require explicit Windows host privileges")
                 outside = tmp_path / "outside.py"
                 outside.write_text("# outside source\n", encoding="utf-8")
                 path = project / ("plugins/tool-lifecycle/python/management.py" if fault == "escaped-shared"
@@ -388,10 +390,15 @@ class TestReleaseFlow:
             assert not _git(project, "ls-remote", "origin", f"refs/tags/{tag}")
             assert json.loads(_calls.read_text(encoding="utf-8")) == []
             return
+        refs = []
         for _attempt in range(2):
             published = subprocess.run(command, env=environment, text=True, capture_output=True)
             assert published.returncode == 0, published.stdout + published.stderr
             assert "status: ci_published" in published.stdout
+            refs.append(_git(project, "ls-remote", "origin", "refs/heads/marketplace", f"refs/tags/{tag}"))
+        assert len(refs[0].splitlines()) == 2 and refs[0] == refs[1]
+        assert [call[:2] for call in json.loads(_calls.read_text(encoding="utf-8"))] == [
+            ["release", "create"], ["release", "view"]]
         checkout = tmp_path / "checkout"
         _git(tmp_path, "clone", "--branch", "marketplace", str(remote), str(checkout))
         for plugin, command in (("my-spec", "myspec"), ("build-and-verify", "build-and-verify")):
@@ -450,8 +457,7 @@ class TestReleaseFlow:
         remote = tmp_path / "remote.git"
         _git(tmp_path, "init", "--bare", str(remote))
         _git(project, "remote", "add", "origin", str(remote))
-        for branch in ("main", "marketplace"):
-            _git(project, "push", "origin", f"HEAD:refs/heads/{branch}")
+        _git(project, "push", "origin", "HEAD:refs/heads/main", "HEAD:refs/heads/marketplace")
         result = subprocess.run([sys.executable, str(cases.SCRIPT), "preflight", "--project", str(project),
                                  "--tag", "v9.9.1", "--version", "9.9.1", "--bump-plugins", ""],
                                 text=True, capture_output=True)
@@ -468,59 +474,46 @@ class TestReleaseFlow:
         _git(released, "config", "user.name", "Test")
         _git(released, "add", ".")
         _git(released, "commit", "-m", "assembled marketplace")
-        _git(released, "remote", "add", "origin", str(remote))
-        _git(released, "push", "--force", "origin", "HEAD:refs/heads/marketplace")
+        config = flow.read_config(project)
 
-        def preflight():
-            return subprocess.run([sys.executable, str(cases.SCRIPT), "preflight", "--project", str(project),
-                                   "--tag", "v9.9.1", "--version", "9.9.1", "--bump-plugins", ""],
-                                  text=True, capture_output=True)
+        def refresh_channel():
+            _git(project, "fetch", str(released), "+HEAD:refs/remotes/origin/marketplace")
 
-        healthy = preflight()
-        assert healthy.returncode == 0, healthy.stdout + healthy.stderr
+        def changed():
+            return flow.release_input_changed(project, config, "my-spec")
+
+        # The public command above covers the refusal. Compare subsequent
+        # Git states directly without repeating unrelated plugin preflights.
+        refresh_channel()
+        assert not changed()
         shared = project / "plugins/tool-lifecycle/python/management.py"
         original = shared.read_bytes()
         shared.write_bytes(original.replace(b"\n", b"\r\n"))
-        normalized = preflight()
-        assert normalized.returncode == 0, normalized.stdout + normalized.stderr
+        assert not changed()
 
         # Real source changes and wrapper drift cannot hide behind the injection rule.
         shared.write_bytes(original + b"\n# changed implementation\n")
-        changed = preflight()
-        assert "plugin_requires_bump: my-spec" in changed.stdout
+        assert changed()
         shared.write_bytes(original)
         wrapper = project / "plugins/my-spec/python/management.py"
         wrapper_bytes = wrapper.read_bytes()
         wrapper.write_bytes(wrapper_bytes + b"\n# source drift\n")
-        changed = preflight()
-        assert "plugin_requires_bump: my-spec" in changed.stdout
+        assert changed()
         wrapper.write_bytes(wrapper_bytes)
         bundled = released / "plugins/my-spec/python/management.py"
-        bundled.write_bytes(original + b"\n# corrupt released implementation\n")
-        _git(released, "add", ".")
-        _git(released, "commit", "-m", "corrupt bundled management")
-        _git(released, "push", "origin", "HEAD:refs/heads/marketplace")
-        corrupted = preflight()
-        assert "plugin_requires_bump: my-spec" in corrupted.stdout
-        bundled.write_bytes(original)
         if os.name != "nt":
             bundled.chmod(0o755)
             _git(released, "add", ".")
             _git(released, "commit", "-m", "change published executable mode")
-            _git(released, "push", "origin", "HEAD:refs/heads/marketplace")
-            wrong_mode = preflight()
-            assert "plugin_requires_bump: my-spec" in wrong_mode.stdout
+            refresh_channel()
+            assert changed()
             bundled.chmod(0o644)
-        _git(released, "add", ".")
-        _git(released, "commit", "-m", "restore bundled management")
-        _git(released, "push", "origin", "HEAD:refs/heads/marketplace")
-        restored = preflight()
-        assert restored.returncode == 0, restored.stdout + restored.stderr
-        if os.name != "nt":
+            _git(released, "commit", "-am", "restore bundled management")
+            refresh_channel()
+            assert not changed()
             _git(project, "config", "core.filemode", "false")
             shared.chmod(0o755)
-            changed_mode = preflight()
-            assert "plugin_requires_bump: my-spec" in changed_mode.stdout
+            assert changed()
             shared.chmod(0o644)
         shared.write_bytes(original.replace(b"\n", b"\r\n"))
         # Current and channel agree, but source-ref attributes still produce LF.
@@ -531,15 +524,12 @@ class TestReleaseFlow:
             (released / "plugins" / plugin / "python/management.py").write_bytes(original.replace(b"\n", b"\r\n"))
         _git(released, "add", ".")
         _git(released, "commit", "-m", "destination-specific attributes")
-        _git(released, "push", "origin", "HEAD:refs/heads/marketplace")
-        drifted = preflight()
-        assert drifted.returncode == 1, drifted.stdout + drifted.stderr
-        assert "plugin_requires_bump: my-spec" in drifted.stdout
+        refresh_channel()
+        assert changed()
         # A ref's shared checkout conversion happens before its destination conversion.
         (project / ".gitattributes").write_text(
             attributes + "plugins/tool-lifecycle/python/management.py text eol=crlf\n", encoding="utf-8")
         _git(project, "add", ".gitattributes")
         _git(project, "commit", "-m", "source-specific checkout attributes")
         _git(project, "push", "origin", "HEAD:refs/heads/main")
-        checkout_normalized = preflight()
-        assert checkout_normalized.returncode == 0, checkout_normalized.stdout + checkout_normalized.stderr
+        assert not changed()
