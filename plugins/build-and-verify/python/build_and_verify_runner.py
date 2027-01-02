@@ -654,9 +654,9 @@ def _is_excluded_relative(relative: str) -> bool:
     )
 
 
-def _all_project_files(project: Path) -> list[str]:
+def _all_project_files(project: Path, root_dir: Path | None = None) -> list[str]:
     files: list[str] = []
-    for root, dirs, names in os.walk(project):
+    for root, dirs, names in os.walk(root_dir or project):
         root_path = Path(root)
         kept_dirs: list[str] = []
         for name in dirs:
@@ -755,28 +755,40 @@ def _baseline_changed_files(
     return _dedupe([path for path in diff.stdout.split("\0") if path]), None
 
 
-def _path_matches(pattern: str, changed_file: str) -> bool:
+def _path_matches(pattern: str, changed_file: str, project: Path | None = None) -> bool:
     raw_pattern = str(pattern).replace("\\", "/").strip()
     directory_pattern = raw_pattern.endswith("/")
     pattern = raw_pattern.strip("/")
-    changed_file = _normalize_path(changed_file)
     if not pattern:
         return False
     if pattern.endswith("/**"):
-        prefix = pattern[:-3].rstrip("/")
-        return changed_file == prefix or changed_file.startswith(prefix + "/")
-    if directory_pattern:
-        prefix = pattern.rstrip("/")
-        return changed_file == prefix or changed_file.startswith(prefix + "/")
-    if any(char in pattern for char in "*?["):
+        pattern = pattern[:-3].rstrip("/")
+        directory_pattern = True
+    elif not directory_pattern and _is_glob_input(pattern):
         return fnmatch.fnmatch(changed_file, pattern)
-    if "/" in pattern:
-        return changed_file == pattern or changed_file.startswith(pattern.rstrip("/") + "/")
-    return changed_file == pattern
+    if directory_pattern or "/" in pattern:
+        return _in_directory(changed_file, pattern, project)
+    return os.path.normcase(changed_file) == os.path.normcase(pattern)
+
+
+def _in_directory(name: str, directory: str, project: Path | None) -> bool:
+    if directory == "." or name == directory or name.startswith(directory + "/"):
+        return True
+    if not os.path.normcase(name + "/").startswith(os.path.normcase(directory + "/")):
+        return False
+    if project is None:
+        return True
+    # Windows can enable case sensitivity for individual directories.
+    visible = project / name[:len(directory)]
+    try:
+        return visible.samefile(project / directory)
+    except FileNotFoundError:
+        # Deleted paths may have no directory left to compare.
+        return not visible.exists()
 
 
 def _selected_checks(
-    checks: list[dict[str, Any]], changed_files: list[str]
+    checks: list[dict[str, Any]], changed_files: list[str], project: Path | None = None,
 ) -> list[dict[str, Any]]:
     selected: list[dict[str, Any]] = []
     for check in checks:
@@ -786,7 +798,7 @@ def _selected_checks(
             if changed_files:
                 selected.append(check)
             continue
-        if any(_path_matches(pattern, changed) for pattern in paths for changed in changed_files):
+        if any(_path_matches(pattern, changed, project) for pattern in paths for changed in changed_files):
             selected.append(check)
     return selected
 
@@ -832,26 +844,34 @@ def _validate_check_inputs(project: Path, check: dict[str, Any]) -> None:
         _validate_project_relative_input(project, input_path)
 
 
-def _git_visible_files(
-    project: Path, relative: str, memo: dict[str, list[Path]] | None = None,
-) -> list[Path] | None:
-    if memo is not None and relative in memo:
-        return memo[relative]
+FileLists = dict[str, list[str] | None]
+
+
+def _walk_files(project: Path, memo: FileLists) -> list[str]:
+    files = memo.get("walk")
+    if files is None:
+        files = memo["walk"] = _all_project_files(project)
+    return files
+
+
+def _git_visible_files(project: Path, memo: FileLists) -> list[str] | None:
+    if "git" in memo:
+        return memo["git"]
     try:
         result = subprocess.run(
-            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", relative],
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."],
             cwd=project,
             check=False,
             text=True,
             capture_output=True,
         )
     except OSError:
-        return None
-    if result.returncode != 0:
-        return None
-    files = [project / name for name in result.stdout.split("\0") if name]
-    if memo is not None:
-        memo[relative] = files
+        result = None
+    if result is None or result.returncode != 0:
+        files = None
+    else:
+        files = list(dict.fromkeys(name for name in result.stdout.split("\0") if name))
+    memo["git"] = files
     return files
 
 
@@ -860,74 +880,51 @@ def _is_glob_input(path: str) -> bool:
 
 
 def _hash_input(
-    project: Path, input_path: str, git_files_memo: dict[str, list[Path]] | None = None,
+    project: Path, input_path: str, git_files_memo: FileLists | None = None,
 ) -> dict[str, Any]:
     relative, path = _validate_project_relative_input(project, input_path)
-    if _is_glob_input(relative):
-        git_files = _git_visible_files(project, ".", git_files_memo)
-        candidates = (
-            git_files
-            if git_files is not None
-            else [project / item for item in _all_project_files(project)]
-        )
-        files: list[dict[str, str]] = []
-        for file_path in candidates:
-            if not file_path.is_file():
-                continue
-            child_relative = file_path.relative_to(project).as_posix()
-            if fnmatch.fnmatch(child_relative, relative):
-                if not _is_relative_to_project(project, file_path):
-                    raise ValueError(f"invalid_input_path: {input_path}")
-                files.append({"path": child_relative, "sha256": _hash_file(file_path)})
-        return {"path": relative, "type": "glob", "files": sorted(files, key=lambda item: item["path"])}
-    if not path.exists():
-        return {"path": relative, "missing": True}
-    if path.is_file():
-        return {"path": relative, "type": "file", "sha256": _hash_file(path)}
-    if path.is_dir():
-        files: list[dict[str, str]] = []
-        git_files = _git_visible_files(project, relative, git_files_memo)
-        if git_files is not None:
-            for file_path in git_files:
-                if not file_path.is_file():
-                    continue
-                child_relative = file_path.relative_to(project).as_posix()
-                if not _is_relative_to_project(project, file_path):
-                    raise ValueError(f"invalid_input_path: {child_relative}")
-                files.append({"path": child_relative, "sha256": _hash_file(file_path)})
-        else:
-            for root, dirs, names in os.walk(path):
-                root_path = Path(root)
-                kept_dirs: list[str] = []
-                for name in dirs:
-                    child_relative = (root_path / name).relative_to(project).as_posix()
-                    if not _is_excluded_relative(child_relative):
-                        kept_dirs.append(name)
-                dirs[:] = kept_dirs
-                for name in sorted(names):
-                    file_path = root_path / name
-                    child_relative = file_path.relative_to(project).as_posix()
-                    if _is_excluded_relative(child_relative):
-                        continue
-                    if not _is_relative_to_project(project, file_path):
-                        raise ValueError(f"invalid_input_path: {child_relative}")
-                    files.append({"path": child_relative, "sha256": _hash_file(file_path)})
-        return {"path": relative, "type": "directory", "files": sorted(files, key=lambda item: item["path"])}
-    return {"path": relative, "type": "other"}
+    glob = _is_glob_input(relative)
+    if not glob:
+        if not path.exists():
+            return {"path": relative, "missing": True}
+        if path.is_file():
+            return {"path": relative, "type": "file", "sha256": _hash_file(path)}
+        if not path.is_dir():
+            return {"path": relative, "type": "other"}
+    files: list[dict[str, str]] = []
+    memo = git_files_memo if git_files_memo is not None else {}
+    candidates = _git_visible_files(project, memo)
+    if candidates is None:
+        # A root walk skips directory links explicitly named as inputs.
+        candidates = _walk_files(project, memo) if glob or relative == "." else _all_project_files(project, path)
+    for name in candidates:
+        matched = fnmatch.fnmatch(name, relative) if glob else _in_directory(name, relative, project)
+        if not matched:
+            continue
+        file_path = project / name
+        if not file_path.is_file():
+            continue
+        if not _is_relative_to_project(project, file_path):
+            raise ValueError(f"invalid_input_path: {input_path if glob else name}")
+        files.append({"path": name, "sha256": _hash_file(file_path)})
+    return {"path": relative, "type": "glob" if glob else "directory",
+            "files": sorted(files, key=lambda item: item["path"])}
 
 
-def _default_cache_inputs(project: Path, paths: list[str]) -> list[str]:
+def _default_cache_inputs(project: Path, paths: list[str], memo: FileLists) -> list[str]:
     matched: list[str] = []
     for pattern in paths:
         normalized = _normalize_path(pattern)
         if Path(pattern).anchor or ".." in Path(normalized).parts:
             raise ValueError(f"invalid_input_path: {pattern}")
+        if pattern.endswith(("/", "\\")):
+            normalized += "/"
         matched.extend(
             relative
-            for relative in _all_project_files(project)
-            if _path_matches(normalized, relative)
+            for relative in _walk_files(project, memo)
+            if _path_matches(normalized, relative, project)
         )
-    return _dedupe(matched)
+    return list(dict.fromkeys(matched))
 
 
 def _cache_key(
@@ -937,20 +934,22 @@ def _cache_key(
     changed_files: list[str] | None = None,
     runtime_identity: str = "unknown",
     input_memo: dict[str, dict[str, Any]] | None = None,
-    git_files_memo: dict[str, list[Path]] | None = None,
+    git_files_memo: FileLists | None = None,
 ) -> str:
+    if git_files_memo is None:
+        git_files_memo = {}
     if "inputs" in check and check.get("inputs") is not None:
         inputs = check.get("inputs") or []
     else:
         paths = check.get("paths") or []
         if paths:
-            inputs = _default_cache_inputs(project, paths)
+            inputs = _default_cache_inputs(project, paths, git_files_memo)
         else:
             inputs = changed_files if changed_files is not None else _changed_files(project)
     hashed_inputs = []
     for item in inputs:
         if input_memo is None:
-            hashed_inputs.append(_hash_input(project, item))
+            hashed_inputs.append(_hash_input(project, item, git_files_memo))
             continue
         relative, _ = _validate_project_relative_input(project, item)
         if relative not in input_memo:
@@ -1470,7 +1469,7 @@ def run_verify(
     configured = _checks(config, "verify")
     checks = [check for check in configured if not pr or check.get("pr", True)]
     config_changed = ".build-and-verify/config.json" in changed
-    selected = checks if full or config_changed else _selected_checks(checks, changed)
+    selected = checks if full or config_changed else _selected_checks(checks, changed, project)
     _report_test_roles(config, selected)
     control.selected = selected
     if invocation_control is not None and os.environ.get("BUILD_AND_VERIFY_STARTUP_GUARD") == "1":
@@ -1488,7 +1487,7 @@ def run_verify(
     pending: list[tuple[int, dict[str, Any]]] = []
     # First-read snapshots are private to preparation; execution always rehashes.
     input_memo: dict[str, dict[str, Any]] = {}
-    git_files_memo: dict[str, list[Path]] = {}
+    git_files_memo: FileLists = {}
     for index, check in enumerate(selected):
         if control.expired():
             results.append(CheckResult(index, check, 1, status="not_started", reason="total_budget_timeout"))
@@ -1661,7 +1660,7 @@ def _run_verify_legacy(
     if pr:
         print(f"excluded-by-pr: {_check_ids([check for check in configured if check.get('pr') is False])}")
     config_changed = ".build-and-verify/config.json" in changed_files
-    selected = checks if full or config_changed else _selected_checks(checks, changed_files)
+    selected = checks if full or config_changed else _selected_checks(checks, changed_files, project)
     _report_test_roles(config, selected)
     if full:
         verify_config = config.get("verify", {})

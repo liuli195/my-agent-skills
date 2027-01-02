@@ -621,9 +621,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         (primary / ".gitignore").write_text("src/ignored.txt\n/run.log\n", encoding="utf-8")
         (primary / "src").mkdir()
         (primary / "src/app.py").write_text("base\n", encoding="utf-8")
+        (primary / "GUARD").mkdir()
+        (primary / "GUARD/a.txt").write_text("first\n", encoding="utf-8")
+        guard = "guard" if (primary / "guard").is_dir() else "GUARD"
         write_runner_config(primary, verify_checks=[
             {"id": "source", "command": command_that_logs("source"),
-             "paths": ["src/**"], "inputs": ["src"]},
+             "paths": ["src/**", guard + "/"], "inputs": ["src", guard]},
             {"id": "base-only", "command": command_that_logs("base-only"),
              "paths": ["base-only.txt"]},
         ])
@@ -657,8 +660,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         checked_git(project, "add", "src/app.py")
         checked_git(project, "commit", "-qm", "change visible input")
         assert "cache-hit:" not in verify()
+        (project / "GUARD/a.txt").write_text("other\n", encoding="utf-8")
+        checked_git(project, "add", "GUARD/a.txt")
+        checked_git(project, "commit", "-qm", "same size directory edit")
+        assert "cache-hit:" not in verify()
         assert (project / "run.log").read_text().splitlines() == [
-            "source", "source",
+            "source", "source", "source",
         ]
 
     @pytest.mark.skipif(os.name != "nt", reason="Windows junction behavior")
