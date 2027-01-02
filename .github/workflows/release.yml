@@ -132,13 +132,14 @@ jobs:
         run: echo "First npm publication needs npm login, two-factor authentication, and Trusted Publisher preparation; candidates were uploaded."
 
       - name: Pin previous formal private packages
+        id: pin
         if: env.FIRST_PUBLISH_REQUIRED != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          proof="$(python source/plugins/tool-lifecycle/private_sources.py --project source --check-tag "$RELEASE_TAG")"
+          proof="$(python source/plugins/tool-lifecycle/private_sources.py --project source --check-tag "$RELEASE_TAG" --archive-output "$GITHUB_OUTPUT")"
           [[ "$proof" =~ ^[0-9a-f]{64}$ ]]
           echo "PRIVATE_PROOF=$proof" >> "$GITHUB_ENV"
 
@@ -186,7 +187,7 @@ jobs:
       - name: Build complete dot release packages
         env:
           GH_TOKEN: ${{ github.token }}
-        if: env.FIRST_PUBLISH_REQUIRED != 'true'
+        if: env.FIRST_PUBLISH_REQUIRED != 'true' && steps.pin.outputs.archive == 'missing'
         shell: bash
         run: |
           set -euo pipefail
@@ -199,7 +200,7 @@ jobs:
           tar -cf "$RUNNER_TEMP/dot-release-packages.tar" -C "$RUNNER_TEMP/dot-release-packages" .
 
       - name: Upload complete dot release packages
-        if: env.FIRST_PUBLISH_REQUIRED != 'true'
+        if: env.FIRST_PUBLISH_REQUIRED != 'true' && steps.pin.outputs.archive == 'missing'
         uses: actions/upload-artifact@v6
         with:
           name: dot-release-packages

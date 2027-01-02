@@ -15,6 +15,7 @@ import zipfile
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 from tests.test_build_and_verify_plugin import (
     REPO_ROOT, command_that_logs, git, run_build_and_verify_subprocess,
@@ -151,6 +152,8 @@ class TestWorkspace:
                              digest="sha256:"+hashlib.sha256(unrelated.getvalue()).hexdigest())
                 runs.insert(0,dict(id=3,head_sha="b"*40,updated_at="2026-01-01T00:15:00Z"))
             releases = [dict(tag_name=previous,published_at="2026-01-01T00:00:00Z",draft=False,prerelease=False)]
+            uploads = {}
+            downloads = []
             def hosted(command,**kwargs):
                 if command[0] != "gh":
                     return real_run(command,**kwargs)
@@ -161,6 +164,15 @@ class TestWorkspace:
                     assert "created=" not in endpoint
                     page = int(endpoint.split("&page=")[1])
                     response = {"workflow_runs":runs[page-1:page],"total_count":len(runs)}
+                elif endpoint.startswith("actions/runs/") and int(endpoint.split("/")[2]) in uploads:
+                    run_id = int(endpoint.split("/")[2])
+                    current = dict(artifact,id=run_id,workflow_run={"id":run_id},
+                                   digest="sha256:"+hashlib.sha256(uploads[run_id]).hexdigest())
+                    response = {"artifacts":[current],"total_count":1}
+                elif endpoint.startswith("actions/artifacts/") and int(endpoint.split("/")[2]) in uploads:
+                    run_id = int(endpoint.split("/")[2])
+                    downloads.append(run_id)
+                    return subprocess.CompletedProcess(command,0,stdout=uploads[run_id])
                 elif endpoint == "actions/runs/3/artifacts":
                     response = {"artifacts":[other],"total_count":1}
                 elif endpoint == "actions/artifacts/3/zip":
@@ -226,6 +238,34 @@ class TestWorkspace:
             path = tmp_path/(tag+".tar")
             with tarfile.open(path,"w") as archive:
                 archive.add(out,arcname=".")
+            if tag == "v2.9.9":
+                workflow = yaml.safe_load((REPO_ROOT/".github/workflows/release.yml").read_text())
+                steps = {s["name"]:s for s in workflow["jobs"]["publish"]["steps"]}
+                pin_step = steps["Pin previous formal private packages"]
+                upload = steps["Upload complete dot release packages"]
+                assert '--archive-output "$GITHUB_OUTPUT"' in pin_step["run"]
+                assert upload["if"].endswith(f" && steps.{pin_step['id']}.outputs.archive == 'missing'")
+                with patch.object(subprocess,"run",hosted), patch("urllib.request.urlopen",side_effect=lambda *a,**kw:raw.open("rb")):
+                    for run_id, expected in ((4,"missing"),(5,"reuse")):
+                        output = tmp_path/str(run_id)
+                        with contextlib.redirect_stdout(io.StringIO()) as capture:
+                            private["main"](["--project",str(project),"--check-tag",tag,"--archive-output",str(output)])
+                        assert capture.getvalue().strip() == pin
+                        decision = output.read_text().strip()
+                        assert decision == "archive="+expected
+                        if decision != "archive=missing":
+                            continue
+                        data = io.BytesIO()
+                        with zipfile.ZipFile(data,"w") as archive:
+                            archive.write(path,"dot-release-packages.tar")
+                        uploads[run_id] = data.getvalue()
+                        runs.insert(0,dict(id=run_id,updated_at="2026-01-02T00:10:00Z"))
+                    assert (list(uploads),downloads) == ([4],[4])
+                    private["main"](["--project",str(project),"--check-tag","v2.9.10"])
+                    uploads[5] = uploads[4]
+                    runs.insert(0,dict(runs[0],id=5))
+                    with pytest.raises(ValueError,match="ambiguous current formal archive"):
+                        check()
             snap = json.loads((out/"snapshots.json").read_bytes())["plugins"][name]
             return path, dict(release=dict(proof["release"],tagName=tag,tagCommit=commit),expectedSha256=snap["sha256"])
 

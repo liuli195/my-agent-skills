@@ -111,7 +111,7 @@ def project_archive(raw, config):
     return projected, provenance
 
 
-def formal_baseline(target, git, api, destination, target_commit=None, *, project):
+def formal_baseline(target, git, api, destination, target_commit=None, *, project, current):
     # A failed upload leaves the target published, but never makes it its own baseline.
     releases = sorted((r for r in json.loads(api('releases?per_page=100'))
                        if r['draft'] is False and r['prerelease'] is False),
@@ -162,6 +162,13 @@ def formal_baseline(target, git, api, destination, target_commit=None, *, projec
             if len(identities) != 1:
                 raise ValueError('ambiguous release archive identity')
             tag_ref, commit = identities.pop()
+            if tag_ref == target_ref or commit == refs.get(target_ref):
+                if latest != target or (tag_ref, commit) != (target_ref, refs[target_ref]):
+                    raise ValueError('current archive tag and commit disagree')
+                if current.exists():
+                    raise ValueError('ambiguous current formal archive')
+                candidate.rename(current)
+                continue
             if tag_ref != ref and commit != refs[ref]:
                 continue
             if (tag_ref, commit) != (ref, refs[ref]):
@@ -171,6 +178,10 @@ def formal_baseline(target, git, api, destination, target_commit=None, *, projec
             candidate.rename(destination)
     if not destination.exists():
         raise ValueError('missing previous formal archive')
+    if current.exists():
+        git('fetch', '--no-tags', 'origin', target_ref+':'+target_ref)
+        if git('rev-parse', target_ref+'^{commit}') != refs[target_ref]:
+            raise ValueError('current formal tag changed')
     return previous
 
 
@@ -248,6 +259,7 @@ def main(argv=None):
     mode.add_argument('--output', type=Path)
     mode.add_argument('--check-tag')
     parser.add_argument('--expected-check')
+    parser.add_argument('--archive-output', type=Path)
     parser.add_argument('--archive-directory', type=Path)
     args = parser.parse_args(argv)
     project = args.project.resolve()
@@ -277,8 +289,10 @@ def main(argv=None):
         target = args.check_tag
     with tempfile.TemporaryDirectory() as directory:
         args.previous_bundle = Path(directory)/'previous.tar'
+        args.current_bundle = Path(directory)/'current.tar'
         args.previous_tag = formal_baseline(target, git, api, args.previous_bundle,
-                                            source['sourceCommit'] if output else None, project=project)
+                                            source['sourceCommit'] if output else None, project=project,
+                                            current=args.current_bundle)
         return project_private(args, project, git, target, output, manifest)
 
 
@@ -320,11 +334,18 @@ def project_private(args, project, git, target, output, manifest):
             modes = {entry.filename: (entry.external_attr >> 16) & 0o111 for entry in archive.infolist()
                      if (entry.external_attr >> 16) & 0o111}
         check_package_version(previous, version, files, modes)
+        if args.current_bundle.exists():
+            current = previous_package(project, git, target, args.current_bundle, name)
+            if current != (version, files, modes):
+                raise ValueError('current formal archive differs from private package')
         if modes:
             raise ValueError('unexpected executable in private package')
         proof.update(json.dumps([name,identity,{k:digest(v) for k,v in files.items()},modes],sort_keys=True).encode())
         pending[name] = version, identity, files, payload, upstream
     if not output:
+        if args.archive_output:
+            with args.archive_output.open('a', encoding='utf-8') as stream:
+                print('archive=reuse' if args.current_bundle.exists() else 'archive=missing', file=stream)
         print(proof.hexdigest())
         return 0
     if args.expected_check is not None and args.expected_check != proof.hexdigest():
