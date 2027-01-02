@@ -3009,20 +3009,43 @@ def test_runner_preparation_shares_inputs_without_changing_cache_identity(tmp_pa
     monkeypatch.setattr(Path, "open", read)
     monkeypatch.setattr(runner.subprocess, "run", query)
     expected = [runner._cache_key(tmp_path, config, check, []) for check in checks]
+    assert queries == [".", "."]
     queries.clear()
     reads.clear()
     inputs, files = {}, {}
     actual = [runner._cache_key(tmp_path, config, check, [], input_memo=inputs, git_files_memo=files) for check in checks]
     assert actual == expected
-    assert queries == ["src", "."] and reads == [path] * 3
+    assert queries == ["."] and reads == [path] * 3
 
 
-def test_runner_preparation_snapshot_ends_before_execution_and_next_invocation(tmp_path, memory_runtime, monkeypatch):
-    path = tmp_path / "input.txt"
+def test_directory_inputs_keep_visible_names_and_match_complete_components(tmp_path, monkeypatch):
+    runner = load_build_and_verify_runner_module()
+    names = ["guard/b.txt", "GUARD/a.txt", "RESEARCH/a.txt", "guarded/c.txt", "guard/b.txt"]
+    for name in names:
+        _remember_input(tmp_path / name, "first")
+    _remember_input(tmp_path / "guard/ignored.txt", "ignored")
+    def query(command, **kwargs):
+        visible = [n for n in names if command[-1] == "." or n.startswith(command[-1] + "/")]
+        return completed(command, stdout="\0".join(visible) + "\0")
+    monkeypatch.setattr(runner.subprocess, "run", query)
+    insensitive = os.path.normcase("GUARD") == "guard"
+    expected = ["GUARD/a.txt", "guard/b.txt"] if insensitive else ["guard/b.txt"]
+    assert [item["path"] for item in runner._hash_input(tmp_path, "guard")["files"]] == expected
+    if insensitive:
+        assert runner._hash_input(tmp_path, "research")["files"][0]["path"] == "RESEARCH/a.txt"
+    for pattern in ["guard/", "guard/**", "parent/guard"]:
+        prefix = "parent/" if pattern.startswith("parent") else ""
+        assert runner._path_matches(pattern, prefix + "GUARD/a.txt") == insensitive
+        assert not runner._path_matches(pattern, prefix + "guarded/a.txt")
+
+
+@pytest.mark.parametrize("input_pattern", ["src/input.txt", "src", "src/*.txt"])
+def test_runner_preparation_snapshot_ends_before_execution_and_next_invocation(tmp_path, memory_runtime, monkeypatch, input_pattern):
+    path = tmp_path / "src/input.txt"
     _remember_input(path, "first")
     write_runner_config(tmp_path, verify_checks=[
         {"id": "modify", "command": ["modify"], "inputs": []},
-        {"id": "target", "command": ["target"], "inputs": ["input.txt"]}])
+        {"id": "target", "command": ["target"], "inputs": [input_pattern]}])
     monkeypatch.setenv("CI", "false")
     monkeypatch.setenv("GITHUB_ACTIONS", "false")
     calls = []
@@ -3039,6 +3062,36 @@ def test_runner_preparation_snapshot_ends_before_execution_and_next_invocation(t
     third = run_check(tmp_path, "verify", runner=execute, changed_files=["input.txt"], execution_context="local")
     assert third.returncode == 0 and "cache-hit: target" not in third.stdout
     assert calls == [["modify"], ["target"], ["target"]]
+
+
+def test_directory_cache_tracks_edits_additions_deletions_and_ignored_files(tmp_path, monkeypatch):
+    runner = load_build_and_verify_runner_module()
+    folder = "GUARD" if os.path.normcase("GUARD") == "guard" else "guard"
+    names = ["guard/b.txt", f"{folder}/a.txt", "guarded/c.txt"]
+    for name in names:
+        _remember_input(tmp_path / name, "first")
+    def query(command, **kwargs):
+        assert command[-1] == "."
+        return completed(command, stdout="\0".join(names) + "\0")
+    monkeypatch.setattr(runner.subprocess, "run", query)
+    write_runner_config(tmp_path, verify_checks=[
+        {"id": "target", "command": ["target"], "paths": ["guard/"], "inputs": ["guard"]}])
+    executor = _declared_runner()
+    def cached():
+        result = run_check(tmp_path, "verify", runner=executor, changed_files=[names[1]], execution_context="local")
+        assert result.returncode == 0 and "checked: target" in result.stdout
+        return "cache-hit: target" in result.stdout
+    assert not cached()
+    _remember_input(tmp_path / "guard/ignored.txt", "ignored")
+    _remember_input(tmp_path / "guarded/c.txt", "other")
+    assert cached()
+    _remember_input(tmp_path / names[1], "other")
+    assert not cached()
+    names.append("guard/new.txt")
+    _remember_input(tmp_path / names[-1], "new")
+    assert not cached()
+    _forget_memory_value(tmp_path / names[0])
+    assert not cached()
 
 
 def test_runner_preparation_never_memoizes_failed_reads(tmp_path, monkeypatch):
@@ -3124,6 +3177,12 @@ def test_runner_globs_reject_only_matching_resolved_external_entries(tmp_path, m
     assert runner._hash_input(tmp_path, "requirements*.txt")["files"] == []
     with pytest.raises(ValueError, match=r"invalid_input_path: \*\.txt"):
         runner._hash_input(tmp_path, "*.txt")
+    _remember_input(tmp_path / "src/inside.txt", "inside")
+    link = tmp_path / "src/link.txt"
+    _remember_input(link, "outside")
+    monkeypatch.setattr(runner.subprocess, "run", lambda command, **kwargs: completed(command, stdout="src/link.txt\0"))
+    with pytest.raises(ValueError, match="invalid_input_path: src/link.txt"):
+        runner._hash_input(tmp_path, "src")
 
 
 @pytest.mark.parametrize("failure,error", [("base", "invalid_baseline: base"),
