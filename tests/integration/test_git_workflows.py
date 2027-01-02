@@ -225,6 +225,19 @@ class TestPrFlow:
 
 
 class TestReleaseFlow:
+    @pytest.fixture(autouse=True)
+    def direct_git_for_windows(self, monkeypatch):
+        # Avoid a launcher process per Git call in these process-heavy cases.
+        # Only use the native binary from the selected Git for Windows install.
+        if os.name != "nt" or not (git := shutil.which("git")):
+            return
+        launcher = Path(git).resolve()
+        native = launcher.parent.parent / "mingw64/bin/git.exe"
+        if launcher.parent.name in {"bin", "cmd"} and native.is_file():
+            core = Path(subprocess.check_output([git, "--exec-path"], text=True).strip())
+            if core.resolve() == (native.parent.parent / "libexec/git-core").resolve():
+                monkeypatch.setenv("PATH", str(native.parent), prepend=os.pathsep)
+
     @pytest.mark.parametrize("external_link", [False, True])
     def test_projects_refreshes_remote_preflight_and_dispatches_release(self, tmp_path: Path, external_link) -> None:
         if os.name == "nt" and external_link:
@@ -261,15 +274,13 @@ class TestReleaseFlow:
         remote = tmp_path / "remote.git"
         _git(tmp_path, "init", "--bare", str(remote))
         _git(project, "remote", "add", "origin", str(remote))
-        for branch in ("main", "marketplace"):
-            _git(project, "push", "origin", f"HEAD:refs/heads/{branch}")
         content = project / "plugins/pr-flow/content.txt"
         content.write_text("remote content\n", encoding="utf-8")
         _git(project, "add", "plugins/pr-flow/content.txt")
         _git(project, "commit", "-m", "remote baseline")
         current = _git(project, "rev-parse", "HEAD")
+        _git(project, "push", "origin", "HEAD:refs/heads/main", "HEAD:refs/heads/marketplace")
         for branch in ("main", "marketplace"):
-            _git(project, "push", "origin", f"HEAD:refs/heads/{branch}")
             _git(project, "update-ref", f"refs/remotes/origin/{branch}", baseline)
         bin_dir, calls_path = _pr_write_fake_gh_sequence(tmp_path / "publish-bin", [
             {}, {"exit_code":1,"stderr":"interrupted after pushing tag"},
@@ -331,8 +342,6 @@ class TestReleaseFlow:
         _git(project, "init", "--initial-branch=main")
         _git(project, "config", "user.email", "test@example.invalid")
         _git(project, "config", "user.name", "Test")
-        _git(project, "add", ".")
-        _git(project, "commit", "-m", "source")
         # Public projection remains safe to run in-place: source wrappers stay wrappers.
         wrappers = {name: (project / "plugins" / name / "python/management.py").read_bytes()
                     for name in ("my-spec", "build-and-verify")}
@@ -347,7 +356,6 @@ class TestReleaseFlow:
         remote = tmp_path / "remote.git"
         _git(tmp_path, "init", "--bare", str(remote))
         _git(project, "remote", "add", "origin", str(remote))
-        _git(project, "push", "origin", "HEAD:refs/heads/marketplace")
         current_versions = [
             tuple(map(int, json.loads((project / "plugins" / plugin / "package.json").read_text(encoding="utf-8"))["version"].split(".")))
             for plugin in ("my-spec", "build-and-verify")
@@ -363,7 +371,7 @@ class TestReleaseFlow:
                 manifest.write_text(json.dumps(metadata), encoding="utf-8")
         _git(project, "add", ".")
         _git(project, "commit", "-m", "advance selected tools")
-        _git(project, "push", "origin", "HEAD:refs/heads/main")
+        _git(project, "push", "origin", "HEAD:refs/heads/main", "HEAD~1:refs/heads/marketplace")
         before = _git(project, "status", "--porcelain")
         bin_dir, _calls = _pr_write_fake_gh_sequence(tmp_path / "gh-bin", [
             {"stdout": f"https://example.invalid/release/{tag}\n"},
