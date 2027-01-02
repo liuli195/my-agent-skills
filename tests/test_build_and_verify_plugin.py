@@ -3018,7 +3018,53 @@ def test_runner_preparation_shares_inputs_without_changing_cache_identity(tmp_pa
     assert queries == ["."] and reads == [path] * 3
 
 
+def test_directory_fallback_walks_explicit_local_link(tmp_path, monkeypatch):
+    runner = load_build_and_verify_runner_module()
+    alias = tmp_path / "alias"
+    _remember_input(alias / "a.txt", "first")
+    monkeypatch.setattr(os, "walk", lambda root: iter([(str(root), [], ["a.txt"] if root == alias else [])]))
+    original_resolve = Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda path, *args, **kwargs:
+        tmp_path / "src" / path.relative_to(alias) if path.is_relative_to(alias) else original_resolve(path, *args, **kwargs))
+    first = runner._hash_input(tmp_path, "alias")
+    assert [entry["path"] for entry in first["files"]] == ["alias/a.txt"]
+    _remember_input(alias / "a.txt", "other")
+    assert runner._hash_input(tmp_path, "alias") != first
+
+
+def test_default_inputs_scan_once_and_keep_directory_boundary(tmp_path, monkeypatch):
+    runner = load_build_and_verify_runner_module()
+    scans, normalized = [], []
+    original = runner._normalize_path
+    def normalize(path):
+        normalized.append(path)
+        return original(path)
+    def scan(project):
+        scans.append(project)
+        return ["guard/a.txt", "guarded/b.txt"]
+    monkeypatch.setattr(runner, "_all_project_files", scan)
+    monkeypatch.setattr(runner, "_normalize_path", normalize)
+    assert runner._default_cache_inputs(tmp_path, ["guard/", "guard/**"], {}) == ["guard/a.txt"]
+    assert scans == [tmp_path] and "guarded/b.txt" not in normalized
+
+
+@pytest.mark.parametrize("same_directory", [True, False])
+def test_case_variants_follow_directory_identity(tmp_path, monkeypatch, same_directory):
+    runner = load_build_and_verify_runner_module()
+    monkeypatch.setattr(os.path, "normcase", lambda name: str(name).lower())
+    monkeypatch.setattr(Path, "samefile", lambda self, other: same_directory)
+    check = {"id": "guard", "paths": ["guard/**"]}
+    assert bool(runner._selected_checks([check], ["GUARD/a.txt"], tmp_path)) == same_directory
+    _remember_input(tmp_path / "guard/b.txt", "first")
+    _remember_input(tmp_path / "GUARD/a.txt", "other")
+    monkeypatch.setattr(runner.subprocess, "run", lambda command, **kwargs:
+        completed(command, stdout="guard/b.txt\0GUARD/a.txt\0"))
+    files = runner._hash_input(tmp_path, "guard")["files"]
+    assert [item["path"] for item in files] == (["GUARD/a.txt", "guard/b.txt"] if same_directory else ["guard/b.txt"])
+
+
 def test_directory_inputs_keep_visible_names_and_match_complete_components(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "samefile", lambda path, other: path == other)
     runner = load_build_and_verify_runner_module()
     names = ["guard/b.txt", "GUARD/a.txt", "RESEARCH/a.txt", "guarded/c.txt", "guard/b.txt"]
     for name in names:
@@ -3028,7 +3074,7 @@ def test_directory_inputs_keep_visible_names_and_match_complete_components(tmp_p
         visible = [n for n in names if command[-1] == "." or n.startswith(command[-1] + "/")]
         return completed(command, stdout="\0".join(visible) + "\0")
     monkeypatch.setattr(runner.subprocess, "run", query)
-    insensitive = os.path.normcase("GUARD") == "guard"
+    insensitive = os.name == "nt"
     expected = ["GUARD/a.txt", "guard/b.txt"] if insensitive else ["guard/b.txt"]
     assert [item["path"] for item in runner._hash_input(tmp_path, "guard")["files"]] == expected
     if insensitive:
@@ -3065,8 +3111,9 @@ def test_runner_preparation_snapshot_ends_before_execution_and_next_invocation(t
 
 
 def test_directory_cache_tracks_edits_additions_deletions_and_ignored_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "samefile", lambda path, other: path == other)
     runner = load_build_and_verify_runner_module()
-    folder = "GUARD" if os.path.normcase("GUARD") == "guard" else "guard"
+    folder = "GUARD" if os.name == "nt" else "guard"
     names = ["guard/b.txt", f"{folder}/a.txt", "guarded/c.txt"]
     for name in names:
         _remember_input(tmp_path / name, "first")
