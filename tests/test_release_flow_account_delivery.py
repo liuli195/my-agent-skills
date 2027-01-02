@@ -151,8 +151,10 @@ def test_release_workflow_uploads_complete_packages_after_publication_without_ac
     upload = steps[names.index("Upload complete dot release packages")]
     assert names.index(publish["name"]) < names.index(build["name"]) < names.index(upload["name"])
     assert "ci-publish" in publish["run"]
-    assert publish["if"] == build["if"] == upload["if"] == "env.FIRST_PUBLISH_REQUIRED != 'true'"
+    assert publish["if"] == "env.FIRST_PUBLISH_REQUIRED != 'true'"
+    assert build["if"] == upload["if"] == publish["if"] + " && steps.pin.outputs.archive == 'missing'"
     baseline = steps[names.index("Pin previous formal private packages")]
+    assert baseline["id"] == "pin" and '--archive-output "$GITHUB_OUTPUT"' in baseline["run"]
     assert names.index(baseline["name"]) < names.index(publish["name"])
     assert baseline["if"] == publish["if"]
     assert names.index(baseline["name"]) < names.index("Publish verified MySpec npm package")
